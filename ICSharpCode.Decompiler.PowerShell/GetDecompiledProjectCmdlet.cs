@@ -68,7 +68,7 @@ namespace ICSharpCode.Decompiler.PowerShell
 
 			try
 			{
-				var task = Task.Run(() => DoDecompile(path));
+				var task = DoDecompileAsync(path);
 				int timeout = 100;
 
 				// Give the decompiler some time to spin up all threads
@@ -108,7 +108,7 @@ namespace ICSharpCode.Decompiler.PowerShell
 
 		private IReadOnlyList<DecompilerException> errors = Array.Empty<DecompilerException>();
 
-		private void DoDecompile(string path)
+		private async Task DoDecompileAsync(string path)
 		{
 			MetadataFile module = Decompiler.TypeSystem.MainModule.MetadataFile;
 			var assemblyResolver = new UniversalAssemblyResolver(module.FileName, false, module.Metadata.DetectTargetFrameworkId());
@@ -118,7 +118,7 @@ namespace ICSharpCode.Decompiler.PowerShell
 			completed = 0;
 			try
 			{
-				decompiler.DecompileProject(module, path);
+				await decompiler.DecompileProject(module, path);
 			}
 			finally
 			{

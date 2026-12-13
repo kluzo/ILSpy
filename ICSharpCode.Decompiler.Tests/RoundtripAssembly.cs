@@ -204,7 +204,7 @@ namespace ICSharpCode.Decompiler.Roundtrip
 						{
 							decompiler.StrongNameKeyFile = Path.Combine(inputDir, snkFilePath);
 						}
-						decompiler.DecompileProject(module, decompiledDir);
+						await decompiler.DecompileProjectAsync(module, decompiledDir);
 						// The exporter reports what it could not decompile instead of throwing, so
 						// without this a decompiler crash produces a stub and the round trip passes.
 						Assert.That(decompiler.Errors.Select(e => e.ToString()), Is.Empty);
