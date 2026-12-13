@@ -34,7 +34,7 @@ namespace ICSharpCode.ILSpyCmd.Tests
 		[Test]
 		public async Task MethodByDocumentationIdString()
 		{
-			var result = await RunAsync(testAssemblyPath, "--disable-updatecheck",
+			var result = await RunAsync(testAssemblyPath,
 				"-m", "M:ICSharpCode.ILSpyCmd.Tests.MemberOptionSample.Add(System.Int32,System.Int32)");
 
 			Assert.That(result.ExitCode, Is.EqualTo(0), result.Error);
@@ -45,7 +45,7 @@ namespace ICSharpCode.ILSpyCmd.Tests
 		[Test]
 		public async Task PropertyByDocumentationIdString()
 		{
-			var result = await RunAsync(testAssemblyPath, "--disable-updatecheck",
+			var result = await RunAsync(testAssemblyPath,
 				"-m", "P:ICSharpCode.ILSpyCmd.Tests.MemberOptionSample.Answer");
 
 			Assert.That(result.ExitCode, Is.EqualTo(0), result.Error);
@@ -57,16 +57,50 @@ namespace ICSharpCode.ILSpyCmd.Tests
 		public async Task MethodByMetadataToken()
 		{
 			int token = typeof(MemberOptionSample).GetMethod(nameof(MemberOptionSample.Add))!.MetadataToken;
-			var result = await RunAsync(testAssemblyPath, "--disable-updatecheck", "-m", $"0x{token:x8}");
+			var result = await RunAsync(testAssemblyPath, "-m", $"0x{token:x8}");
 
 			Assert.That(result.ExitCode, Is.EqualTo(0), result.Error);
 			Assert.That(result.Output, Does.Contain("int Add(int a, int b)"));
 		}
 
+		/// <summary>
+		/// The short form is what a user reaches for, because knowing the parameter list means
+		/// knowing the overload count beforehand. Where it names one member, it just works.
+		/// </summary>
+		[Test]
+		public async Task ShortFormWithoutSignatureDecompilesTheMember()
+		{
+			var result = await RunAsync(testAssemblyPath,
+				"-m", "M:ICSharpCode.ILSpyCmd.Tests.MemberOptionSample.Add");
+
+			Assert.That(result.ExitCode, Is.EqualTo(0), result.Error);
+			Assert.That(result.Output, Does.Contain("int Add(int a, int b)"));
+			Assert.That(result.Output, Does.Not.Contain("names 2 members"));
+		}
+
+		/// <summary>
+		/// The short form of an overloaded member names the whole group. Every member is shown -
+		/// making the user re-run with a full signature would defeat the point of accepting the
+		/// short form - with a comment saying the ID was ambiguous and what it matched.
+		/// </summary>
+		[Test]
+		public async Task ShortFormOfOverloadedMemberDecompilesEveryMember()
+		{
+			var result = await RunAsync(testAssemblyPath,
+				"-m", "M:ICSharpCode.ILSpyCmd.Tests.MemberOptionSample.Scale");
+
+			Assert.That(result.ExitCode, Is.EqualTo(0), result.Error);
+			Assert.That(result.Output, Does.Contain("int Scale(int value)"));
+			Assert.That(result.Output, Does.Contain("string Scale(string value)"));
+			Assert.That(result.Output, Does.Contain("names 2 members"));
+			Assert.That(result.Output, Does.Contain("M:ICSharpCode.ILSpyCmd.Tests.MemberOptionSample.Scale(System.Int32)"));
+			Assert.That(result.Output, Does.Contain("M:ICSharpCode.ILSpyCmd.Tests.MemberOptionSample.Scale(System.String)"));
+		}
+
 		[Test]
 		public async Task UnknownMemberReportsError()
 		{
-			var result = await RunAsync(testAssemblyPath, "--disable-updatecheck",
+			var result = await RunAsync(testAssemblyPath,
 				"-m", "M:ICSharpCode.ILSpyCmd.Tests.MemberOptionSample.DoesNotExist");
 
 			Assert.That(result.ExitCode, Is.EqualTo(ProgramExitCodes.EX_DATAERR));
@@ -76,7 +110,7 @@ namespace ICSharpCode.ILSpyCmd.Tests
 		[Test]
 		public async Task MalformedTokenReportsTokenSpecificError()
 		{
-			var result = await RunAsync(testAssemblyPath, "--disable-updatecheck", "-m", "0xZZ000001");
+			var result = await RunAsync(testAssemblyPath, "-m", "0xZZ000001");
 
 			Assert.That(result.ExitCode, Is.EqualTo(ProgramExitCodes.EX_DATAERR));
 			Assert.That(result.Error, Does.Contain("metadata token"));
@@ -86,7 +120,7 @@ namespace ICSharpCode.ILSpyCmd.Tests
 		[Test]
 		public async Task MemberOfAnotherModuleReportsDistinctError()
 		{
-			var result = await RunAsync(testAssemblyPath, "--disable-updatecheck", "-m", "M:System.Object.ToString");
+			var result = await RunAsync(testAssemblyPath, "-m", "M:System.Object.ToString");
 
 			Assert.That(result.ExitCode, Is.EqualTo(ProgramExitCodes.EX_DATAERR));
 			Assert.That(result.Error, Does.Contain("defined in"));
@@ -95,7 +129,7 @@ namespace ICSharpCode.ILSpyCmd.Tests
 		[Test]
 		public async Task SurroundingWhitespaceIsIgnored()
 		{
-			var result = await RunAsync(testAssemblyPath, "--disable-updatecheck",
+			var result = await RunAsync(testAssemblyPath,
 				"-m", " M:ICSharpCode.ILSpyCmd.Tests.MemberOptionSample.Add(System.Int32,System.Int32) ");
 
 			Assert.That(result.ExitCode, Is.EqualTo(0), result.Error);
@@ -105,7 +139,7 @@ namespace ICSharpCode.ILSpyCmd.Tests
 		[Test]
 		public async Task OutOfRangeTokenReportsError()
 		{
-			var result = await RunAsync(testAssemblyPath, "--disable-updatecheck", "-m", "0x06ffffff");
+			var result = await RunAsync(testAssemblyPath, "-m", "0x06ffffff");
 
 			Assert.That(result.ExitCode, Is.EqualTo(ProgramExitCodes.EX_DATAERR));
 			Assert.That(result.Error, Does.Contain("0x06ffffff"));
@@ -114,7 +148,7 @@ namespace ICSharpCode.ILSpyCmd.Tests
 		[Test]
 		public async Task TypeAndMemberOptionsAreMutuallyExclusive()
 		{
-			var result = await RunAsync(testAssemblyPath, "--disable-updatecheck",
+			var result = await RunAsync(testAssemblyPath,
 				"-t", "ICSharpCode.ILSpyCmd.Tests.MemberOptionSample",
 				"-m", "P:ICSharpCode.ILSpyCmd.Tests.MemberOptionSample.Answer");
 
@@ -133,6 +167,16 @@ namespace ICSharpCode.ILSpyCmd.Tests
 
 		public void Unrelated()
 		{
+		}
+
+		public int Scale(int value)
+		{
+			return value * 2;
+		}
+
+		public string Scale(string value)
+		{
+			return value + value;
 		}
 	}
 }

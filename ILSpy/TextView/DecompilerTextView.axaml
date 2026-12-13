@@ -22,8 +22,7 @@
 		     and carries the shared decompiler-view styling: themed background and selection
 		     highlight, user-selected editor font, redraw on theme-variant changes. -->
 		<textView:DecompilerTextEditor Name="Editor"
-		                               IsReadOnly="True"
-		                               ShowLineNumbers="True" />
+			                               IsReadOnly="True" />
 		<Border Name="WaitAdorner"
 		        Background="{DynamicResource ILSpy.EditorWaitAdornerBackground}"
 		        IsVisible="{Binding IsDecompiling}">
@@ -40,7 +39,7 @@
 					           Text="{Binding ProgressTitle}" />
 					<ProgressBar Name="ProgressBar"
 					             x:CompileBindings="False"
-					             IsIndeterminate="{Binding ProgressIsIndeterminate}"
+					             IsIndeterminate="{Binding ProgressBarIsIndeterminate}"
 					             Minimum="0"
 					             Maximum="{Binding ProgressMaximum}"
 					             Value="{Binding ProgressValue}"
@@ -68,9 +67,9 @@
 				</StackPanel>
 			</Grid>
 		</Border>
-		<!-- Zoom-buttons overlay: bottom-right corner of the editor, auto-hides at default
-		     font size unless DisplaySettings.AlwaysShowZoomButtons is on. Bound at code-
-		     behind time once DisplaySettings is resolvable from composition. -->
+		<!-- Zoom-buttons overlay: bottom-right corner of the editor, auto-hides at 100% zoom
+		     unless AlwaysShowZoomButtons is on. Bound at code-behind time once DisplaySettings
+		     is resolvable from composition. -->
 		<textView:ZoomButtons Name="ZoomButtons" />
 		<!-- Hover documentation popup (configured in SetupRichPopup). It must be declared
 		     here rather than constructed detached: with overlay popups (see

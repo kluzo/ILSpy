@@ -1,3 +1,4 @@
+#!/usr/bin/env pwsh
 if (-not ($PSVersionTable.PSCompatibleVersions -contains "5.0")) {
 	Write-Error "This script requires at least powershell version 5.0!";
 	return 255;
@@ -115,7 +116,7 @@ try {
 		return 0;
 	}
 
-	if (-not (Test-File "ILSpy.sln")) {
+	if (-not (Test-File "ILSpy.slnx")) {
 		Write-Error "Working directory must be the ILSpy repo root!";
 		return 2;
 	}

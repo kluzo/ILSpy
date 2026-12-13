@@ -48,17 +48,10 @@ public class BookmarkContextMenuTests
 		var manager = AppComposition.Current.GetExport<BookmarkManager>();
 		manager.Clear();
 
-		var coreLibName = typeof(object).Assembly.GetName().Name!;
-		var typeNode = vm.AssemblyTreeModel.FindNode<TypeTreeNode>(coreLibName, "System", "System.Object");
-		vm.AssemblyTreeModel.SelectNode(typeNode);
-		await vm.DockWorkspace.WaitForDecompiledTextAsync();
+		await vm.ShowSampleAsync(typeof(DecompileSample));
 
 		var view = await window.WaitForComponent<DecompilerTextView>();
-		for (int i = 0; i < 8; i++)
-		{
-			Dispatcher.UIThread.RunJobs();
-			await Task.Delay(25);
-		}
+		await Waiters.WaitForIdleAsync();
 
 		var bookmarkableLines = Enumerable.Range(1, view.Editor.Document.LineCount)
 			.Where(view.CanToggleBookmarkAtLine)
@@ -78,7 +71,7 @@ public class BookmarkContextMenuTests
 
 		manager.Bookmarks.Should().ContainSingle();
 		view.GetLineForBookmark(manager.Bookmarks[0]).Should().Be(clickedLine);
-		manager.Bookmarks[0].LocationNodeName.Should().Be("System.Object");
+		manager.Bookmarks[0].LocationNodeName.Should().Be(typeof(DecompileSample).FullName);
 	}
 
 	[AvaloniaTest]
@@ -88,17 +81,10 @@ public class BookmarkContextMenuTests
 		var manager = AppComposition.Current.GetExport<BookmarkManager>();
 		manager.Clear();
 
-		var coreLibName = typeof(object).Assembly.GetName().Name!;
-		var objectNode = vm.AssemblyTreeModel.FindNode<TypeTreeNode>(coreLibName, "System", "System.Object");
-		vm.AssemblyTreeModel.SelectNode(objectNode);
-		await vm.DockWorkspace.WaitForDecompiledTextAsync();
+		await vm.ShowSampleAsync(typeof(DecompileSample));
 
 		var view = await window.WaitForComponent<DecompilerTextView>();
-		for (int i = 0; i < 8; i++)
-		{
-			Dispatcher.UIThread.RunJobs();
-			await Task.Delay(25);
-		}
+		await Waiters.WaitForIdleAsync();
 
 		int line = Enumerable.Range(1, view.Editor.Document.LineCount)
 			.First(view.CanToggleBookmarkAtLine);
@@ -113,12 +99,12 @@ public class BookmarkContextMenuTests
 		bookmark.ViewState.Should().NotBeNull();
 		bookmark.ViewState = bookmark.ViewState! with { SelectedTreeNodePath = new[] { "Missing assembly", "Missing type" } };
 
-		var stringNode = vm.AssemblyTreeModel.FindNode<TypeTreeNode>(coreLibName, "System", "System.String");
-		vm.AssemblyTreeModel.SelectNode(stringNode);
+		var otherNode = await vm.OpenSampleAsync(typeof(DecompileSampleOther));
+		vm.AssemblyTreeModel.SelectNode(otherNode);
 
 		await AppComposition.Current.GetExport<BookmarkNavigator>().NavigateToAsync(bookmark);
 
-		((object?)vm.AssemblyTreeModel.SelectedItem).Should().BeSameAs(stringNode);
+		((object?)vm.AssemblyTreeModel.SelectedItem).Should().BeSameAs(otherNode);
 	}
 
 	[AvaloniaTest]

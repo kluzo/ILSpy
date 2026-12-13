@@ -22,6 +22,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
 
+using ICSharpCode.ILSpy.Controls.TreeView;
 using ICSharpCode.ILSpyX.TreeView;
 
 namespace ICSharpCode.ILSpy.Controls
@@ -32,7 +33,7 @@ namespace ICSharpCode.ILSpy.Controls
 	//   - presenter Indent step  = 16 px (DataGridHierarchicalPresenterIndent)
 	//   - expander column width  = 13 px (DataGridHierarchicalExpanderSize override)
 	//   - expander glyph centred at +8.5 px inside its column
-	public class TreeLines : Control
+	public partial class TreeLines : Control
 	{
 		// 18.5 = icon centre (25) - expander centre (6.5): one step puts a child's +/- box directly
 		// under its parent's icon, so the vertical line passes through both.
@@ -42,30 +43,27 @@ namespace ICSharpCode.ILSpy.Controls
 
 		static readonly IPen Pen;
 
-		public static readonly StyledProperty<SharpTreeNode?> NodeProperty =
-			AvaloniaProperty.Register<TreeLines, SharpTreeNode?>(nameof(Node));
-
-		public static readonly StyledProperty<int> LevelProperty =
-			AvaloniaProperty.Register<TreeLines, int>(nameof(Level));
+		/// <summary>
+		/// Inherited from the hosting <see cref="SharpTreeView"/>; stays at its default (lines
+		/// shown) where there is none.
+		/// </summary>
+		public static readonly StyledProperty<bool> ShowLinesProperty =
+			SharpTreeView.ShowLinesProperty.AddOwner<TreeLines>();
 
 		static TreeLines()
 		{
 			// Classic Windows-Explorer dotted connector lines.
 			var pen = new Pen(Brushes.Gray, 1) { DashStyle = new DashStyle(new double[] { 1, 1 }, 0) };
 			Pen = pen.ToImmutable();
-			AffectsRender<TreeLines>(NodeProperty, LevelProperty);
+			AffectsRender<TreeLines>(NodeProperty, LevelProperty, ShowLinesProperty);
 			IsHitTestVisibleProperty.OverrideDefaultValue<TreeLines>(false);
 		}
 
-		public SharpTreeNode? Node {
-			get => GetValue(NodeProperty);
-			set => SetValue(NodeProperty, value);
-		}
+		[GeneratedStyledProperty]
+		public partial SharpTreeNode? Node { get; set; }
 
-		public int Level {
-			get => GetValue(LevelProperty);
-			set => SetValue(LevelProperty, value);
-		}
+		[GeneratedStyledProperty]
+		public partial int Level { get; set; }
 
 		// Centre a 1px stroke on a pixel boundary.
 		static double Snap(double v) => Math.Floor(v) + 0.5;
@@ -73,7 +71,7 @@ namespace ICSharpCode.ILSpy.Controls
 		public override void Render(DrawingContext context)
 		{
 			var node = Node;
-			if (node == null || node.IsRoot)
+			if (node == null || node.IsRoot || !GetValue(ShowLinesProperty))
 				return;
 
 			double height = Bounds.Height;

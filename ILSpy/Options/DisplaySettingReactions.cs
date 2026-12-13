@@ -77,6 +77,7 @@ namespace ICSharpCode.ILSpy.Options
 			// Editor-only (DecompilerTextView applies these directly to the AvaloniaEdit control).
 			[nameof(DisplaySettings.SelectedFont)] = DisplaySettingReaction.EditorLive,
 			[nameof(DisplaySettings.SelectedFontSize)] = DisplaySettingReaction.EditorLive,
+			[nameof(DisplaySettings.EditorZoomFactor)] = DisplaySettingReaction.EditorLive,
 			[nameof(DisplaySettings.ShowLineNumbers)] = DisplaySettingReaction.EditorLive,
 			[nameof(DisplaySettings.EnableWordWrap)] = DisplaySettingReaction.EditorLive,
 			[nameof(DisplaySettings.HighlightCurrentLine)] = DisplaySettingReaction.EditorLive,
@@ -84,7 +85,9 @@ namespace ICSharpCode.ILSpy.Options
 			// The text view shows/hides its own omnibar from this; tree and output are unaffected.
 			[nameof(DisplaySettings.EnableOmnibar)] = DisplaySettingReaction.EditorLive,
 			// Read at click time inside the text view; nothing needs re-decompilation.
-			[nameof(DisplaySettings.HighlightMemberReferences)] = DisplaySettingReaction.EditorLive,
+			[nameof(DisplaySettings.NavigateOnCtrlClick)] = DisplaySettingReaction.EditorLive,
+			// The text view re-evaluates the caret highlight itself; nothing needs re-decompilation.
+			[nameof(DisplaySettings.HighlightSymbolsUnderCaret)] = DisplaySettingReaction.EditorLive,
 
 			// No model-side reaction.
 			[nameof(DisplaySettings.StyleWindowTitleBar)] = DisplaySettingReaction.None,

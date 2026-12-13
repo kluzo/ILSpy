@@ -8,7 +8,7 @@
 
   <PropertyGroup>
     <!-- The BAML round-trip cases compile WPF XAML into this assembly, so the project is
-         Windows-bound (built and run only in the Windows CI leg via ILSpy.sln). EnableWindowsTargeting
+         Windows-bound (built and run only in the Windows CI leg via ILSpy.slnx). EnableWindowsTargeting
          lets the package graph restore on non-Windows hosts, so the lock file can be generated and
          verified anywhere even though the tests themselves only execute on Windows. -->
     <TargetFramework>net11.0-windows</TargetFramework>
@@ -18,7 +18,7 @@
     <!-- RID-complete lock so the committed packages.lock.json matches regardless of the host that
          restores it; the concrete RuntimeIdentifier gives BamlTestRunner the bin\...\<rid> layout
          it walks up from to find the .xaml sources. -->
-    <RuntimeIdentifiers>win-x64;win-arm64;linux-x64;osx-arm64</RuntimeIdentifiers>
+    <RuntimeIdentifiers>win-x64;win-arm64;linux-x64;linux-arm64;osx-arm64</RuntimeIdentifiers>
     <RuntimeIdentifier Condition="$(IsWindowsX64) == true">win-x64</RuntimeIdentifier>
     <RuntimeIdentifier Condition="$(IsWindowsARM64) == true">win-arm64</RuntimeIdentifier>
 
@@ -66,6 +66,9 @@
     </Compile>
     <Compile Include="Cases\CustomControl.cs" />
     <Compile Include="Cases\Issue1547.xaml.cs" />
+    <Compile Include="Cases\Issue1688.xaml.cs">
+      <DependentUpon>Issue1688.xaml</DependentUpon>
+    </Compile>
     <Compile Include="Cases\Issue2097.xaml.cs" />
     <Compile Include="Cases\Issue2116.xaml.cs" />
     <Compile Include="Cases\Issue3318.xaml.cs" />
@@ -100,6 +103,9 @@
       <Generator>MSBuild:Compile</Generator>
     </Page>
     <Page Include="Cases\Issue1547.xaml">
+      <Generator>MSBuild:Compile</Generator>
+    </Page>
+    <Page Include="Cases\Issue1688.xaml">
       <Generator>MSBuild:Compile</Generator>
     </Page>
     <Page Include="Cases\Issue2052.xaml">

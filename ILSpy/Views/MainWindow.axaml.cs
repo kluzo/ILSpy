@@ -16,11 +16,17 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
+using System;
 using System.ComponentModel;
 using System.Composition;
+using System.Runtime.InteropServices;
 
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Platform;
+using Avalonia.Threading;
 
 using ICSharpCode.ILSpy.AppEnv;
 using ICSharpCode.ILSpy.ViewModels;
@@ -47,7 +53,10 @@ namespace ICSharpCode.ILSpy.Views
 		}
 
 		[ImportingConstructor]
-		public MainWindow(MainWindowViewModel viewModel, SettingsService settingsService)
+		public MainWindow(
+			MainWindowViewModel viewModel,
+			SettingsService settingsService,
+			ICSharpCode.ILSpy.Analyzers.AnalyzeCommand analyzeCommand)
 		{
 			AppLog.Mark("MainWindow ctor entered");
 			this.settingsService = settingsService;
@@ -60,7 +69,23 @@ namespace ICSharpCode.ILSpy.Views
 			// gesture that triggered the DBus call. No-op unless that category is enabled.
 			InputDiagnostics.Attach(this);
 			ICSharpCode.ILSpy.MainMenu.Attach(this);
+			KeyBindings.Add(new KeyBinding {
+				Gesture = new KeyGesture(Key.R, KeyModifiers.Control),
+				Command = analyzeCommand,
+			});
+			// Mouse back/forward buttons navigate the history, like Alt+Left / Alt+Right. There is
+			// no KeyBinding equivalent for pointer buttons, so listen window-wide. The press is
+			// swallowed while tunnelling (the window is the first stop) so the control under the
+			// pointer never sees it as a click: Dock would activate the pane, AvaloniaEdit would
+			// focus the editor or toggle a folding marker. The release then navigates;
+			// handledEventsToo because inner controls handle pointer events for their own gestures
+			// without ever using the X buttons.
+			AddHandler(PointerPressedEvent, OnBrowserNavigationPointerPressed, RoutingStrategies.Tunnel);
+			AddHandler(PointerReleasedEvent, OnBrowserNavigationPointerReleased,
+				RoutingStrategies.Bubble, handledEventsToo: true);
 			ApplySessionSettings(settingsService.SessionSettings);
+			if (OperatingSystem.IsWindows())
+				Win32Properties.AddWndProcHookCallback(this, TaskbarIconWndProcHook);
 			Opened += async (_, _) => {
 				AppLog.Mark("MainWindow.Opened fired");
 				using (AppLog.Phase("AssemblyTreeModel.Initialize"))
@@ -71,29 +96,109 @@ namespace ICSharpCode.ILSpy.Views
 				// Surface any non-fatal composition failures (failed plugins, uninstantiable menu/
 				// toolbar commands) once the menu and toolbar have finished building. Deferred to a
 				// later dispatcher turn so those builders' own Loaded handlers have run first.
-				Avalonia.Threading.Dispatcher.UIThread.Post(SurfaceCompositionErrors,
+				Avalonia.Threading.Dispatcher.UIThread.Post(() => SurfaceCompositionErrors(activate: true),
 					Avalonia.Threading.DispatcherPriority.Background);
+				// A part that only fails after this first report gets a report when it does.
+				AppEnv.CompositionErrors.Reported += SurfaceCompositionErrorsLater;
+				Closed += (_, _) => AppEnv.CompositionErrors.Reported -= SurfaceCompositionErrorsLater;
 			};
 			AppLog.Mark("MainWindow ctor exited");
 		}
 
-		static void SurfaceCompositionErrors()
+		void OnBrowserNavigationPointerPressed(object? sender, PointerPressedEventArgs e)
+		{
+			if (e.GetCurrentPoint(this).Properties.PointerUpdateKind
+				is PointerUpdateKind.XButton1Pressed or PointerUpdateKind.XButton2Pressed)
+			{
+				e.Handled = true;
+			}
+		}
+
+		void OnBrowserNavigationPointerReleased(object? sender, PointerReleasedEventArgs e)
+		{
+			if (DataContext is not MainWindowViewModel viewModel)
+				return;
+			var command = e.InitialPressMouseButton switch {
+				MouseButton.XButton1 => viewModel.DockWorkspace.NavigateBackCommand,
+				MouseButton.XButton2 => viewModel.DockWorkspace.NavigateForwardCommand,
+				_ => null
+			};
+			if (command?.CanExecute(null) == true)
+			{
+				command.Execute(null);
+				e.Handled = true;
+			}
+		}
+
+		int compositionReportQueued;
+
+		// Errors come in bursts (one menu with several broken icons) and from any thread. Those
+		// recorded before the queued report runs share it.
+		void SurfaceCompositionErrorsLater()
+		{
+			if (System.Threading.Interlocked.Exchange(ref compositionReportQueued, 1) != 0)
+				return;
+			Avalonia.Threading.Dispatcher.UIThread.Post(() => {
+				System.Threading.Volatile.Write(ref compositionReportQueued, 0);
+				// Behind the active document: the user is in the middle of something else.
+				SurfaceCompositionErrors(activate: false);
+			}, Avalonia.Threading.DispatcherPriority.Background);
+		}
+
+		static void SurfaceCompositionErrors(bool activate)
 		{
 			if (!AppEnv.CompositionErrors.Any)
 				return;
 			try
 			{
+				// One tab holds the complete list, however often it is reported.
 				var output = new TextView.AvaloniaEditTextOutput { Title = "Composition Errors" };
 				AppEnv.CompositionErrors.WriteTo(output);
 				AppEnv.AppComposition.Current
 					.GetExport<ICSharpCode.ILSpy.Docking.DockWorkspace>()
-					.ShowTextInNewTab("Composition Errors", output);
+					.ShowTextInSingletonTab("Composition Errors", output, activate);
 			}
 			catch (System.Exception ex)
 			{
 				// Surfacing the report must never itself crash startup.
 				System.Diagnostics.Debug.WriteLine($"[MainWindow] SurfaceCompositionErrors failed: {ex}");
 			}
+		}
+
+		const uint WM_SETTINGCHANGE = 0x001A;
+		const uint WM_POWERBROADCAST = 0x0218;
+		const int PBT_APMRESUMEAUTOMATIC = 0x12;
+
+		bool windowIconRefreshPending;
+
+		// The Windows taskbar re-queries window icons when the system theme flips. A query that
+		// arrives while the UI thread is not pumping messages (typically right after resume from
+		// hibernate, which is also when a scheduled light/dark switch fires) goes unanswered, and
+		// the taskbar button stays blank because nothing prompts the taskbar to ask again.
+		// These messages are only dispatched once the thread pumps again, so re-sending the icon
+		// shortly afterwards repairs the button. The delay coalesces the burst of
+		// ImmersiveColorSet broadcasts a single theme flip produces.
+		IntPtr TaskbarIconWndProcHook(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+		{
+			bool iconMayBeLost = (msg == WM_POWERBROADCAST && wParam == PBT_APMRESUMEAUTOMATIC)
+				|| (msg == WM_SETTINGCHANGE && Marshal.PtrToStringUni(lParam) == "ImmersiveColorSet");
+			if (iconMayBeLost && !windowIconRefreshPending)
+			{
+				windowIconRefreshPending = true;
+				DispatcherTimer.RunOnce(() => {
+					windowIconRefreshPending = false;
+					ReapplyWindowIcon();
+				}, TimeSpan.FromSeconds(2));
+			}
+			return IntPtr.Zero;
+		}
+
+		// The platform window ignores an assignment of the WindowIcon instance it already holds,
+		// so re-sending the icon to the OS requires a new instance.
+		internal void ReapplyWindowIcon()
+		{
+			using var stream = AssetLoader.Open(new Uri("avares://ILSpy/Assets/ILSpy.ico"));
+			Icon = new WindowIcon(stream);
 		}
 
 		void ApplySessionSettings(SessionSettings session)

@@ -78,6 +78,12 @@ namespace ICSharpCode.Decompiler.Metadata
 		readonly string dotnetBasePath = FindDotNetExeDirectory();
 		readonly string preferredRuntimePack;
 
+		/// <summary>
+		/// The resolver this path finder belongs to, which holds any open scope. Null when nobody
+		/// owns it, and then every scan below reads the file system.
+		/// </summary>
+		internal UniversalAssemblyResolver Owner { get; set; }
+
 		public DotNetCorePathFinder(TargetFrameworkIdentifier targetFramework, Version targetFrameworkVersion,
 			string preferredRuntimePack)
 		{
@@ -108,6 +114,10 @@ namespace ICSharpCode.Decompiler.Metadata
 			{
 				packages = LoadPackageInfos(depsJsonFileName, targetFrameworkIdString).ToArray();
 
+				// Every runtime component of a package resolves to the same folder, so without
+				// this the same directory is probed once per assembly the package contains, for
+				// every reference that is looked up.
+				var knownPackageBasePaths = new HashSet<string>();
 				foreach (var path in LookupPaths)
 				{
 					if (string.IsNullOrWhiteSpace(path))
@@ -119,8 +129,11 @@ namespace ICSharpCode.Decompiler.Metadata
 						foreach (var item in p.RuntimeComponents)
 						{
 							var itemPath = Path.GetDirectoryName(item);
-							var fullPath = Path.Combine(path, p.Name, p.Version, itemPath).ToLowerInvariant();
-							if (Directory.Exists(fullPath))
+							var fullPath = Path.Combine(path, p.Name, p.Version, itemPath);
+							if (!IsWithinDirectory(path, fullPath))
+								continue;
+							fullPath = fullPath.ToLowerInvariant();
+							if (knownPackageBasePaths.Add(fullPath) && Directory.Exists(fullPath))
 								packageBasePaths.Add(fullPath);
 						}
 					}
@@ -144,15 +157,20 @@ namespace ICSharpCode.Decompiler.Metadata
 
 		public string TryResolveDotNetCore(IAssemblyReference name)
 		{
+			if (!UniversalAssemblyResolver.IsSimpleFileName(name.Name))
+				return null;
+
 			foreach (var basePath in searchPaths.Concat(packageBasePaths))
 			{
-				if (File.Exists(Path.Combine(basePath, name.Name + ".dll")))
+				var file = Path.Combine(basePath, name.Name + ".dll");
+				if (File.Exists(file))
 				{
-					return Path.Combine(basePath, name.Name + ".dll");
+					return file;
 				}
-				else if (File.Exists(Path.Combine(basePath, name.Name + ".exe")))
+				file = Path.Combine(basePath, name.Name + ".exe");
+				if (File.Exists(file))
 				{
-					return Path.Combine(basePath, name.Name + ".exe");
+					return file;
 				}
 			}
 
@@ -211,9 +229,28 @@ namespace ICSharpCode.Decompiler.Metadata
 			}
 		}
 
+		static bool IsWithinDirectory(string directory, string path)
+		{
+			try
+			{
+				string fullDirectory = Path.GetFullPath(directory);
+				if (!fullDirectory.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal))
+					fullDirectory += Path.DirectorySeparatorChar;
+				string fullPath = Path.GetFullPath(path);
+				var comparison = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+					? StringComparison.OrdinalIgnoreCase
+					: StringComparison.Ordinal;
+				return fullPath.StartsWith(fullDirectory, comparison);
+			}
+			catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+			{
+				return false;
+			}
+		}
+
 		public string TryResolveDotNetCoreShared(IAssemblyReference name, out string runtimePack)
 		{
-			if (dotnetBasePath == null)
+			if (dotnetBasePath == null || !UniversalAssemblyResolver.IsSimpleFileName(name.Name))
 			{
 				runtimePack = null;
 				return null;
@@ -223,7 +260,9 @@ namespace ICSharpCode.Decompiler.Metadata
 
 			if (preferredRuntimePack != null)
 			{
-				runtimePacks = new[] { preferredRuntimePack }.Concat(runtimePacks);
+				// The preferred pack is usually one of the defaults as well; listing it twice means
+				// scanning its directory twice for every reference that is not in it.
+				runtimePacks = new[] { preferredRuntimePack }.Concat(RuntimePacks.Where(p => p != preferredRuntimePack));
 			}
 
 			foreach (string pack in runtimePacks)
@@ -232,14 +271,18 @@ namespace ICSharpCode.Decompiler.Metadata
 				string basePath = Path.Combine(dotnetBasePath, "shared", pack);
 				if (!Directory.Exists(basePath))
 					continue;
-				var closestVersion = GetClosestVersionFolder(basePath, targetFrameworkVersion);
-				if (File.Exists(Path.Combine(basePath, closestVersion, name.Name + ".dll")))
+				var closestVersion = Owner != null
+					? Owner.GetOrAddVersionFolder(basePath, p => GetClosestVersionFolder(p, targetFrameworkVersion))
+					: GetClosestVersionFolder(basePath, targetFrameworkVersion);
+				var file = Path.Combine(basePath, closestVersion, name.Name + ".dll");
+				if (File.Exists(file))
 				{
-					return Path.Combine(basePath, closestVersion, name.Name + ".dll");
+					return file;
 				}
-				else if (File.Exists(Path.Combine(basePath, closestVersion, name.Name + ".exe")))
+				file = Path.Combine(basePath, closestVersion, name.Name + ".exe");
+				if (File.Exists(file))
 				{
-					return Path.Combine(basePath, closestVersion, name.Name + ".exe");
+					return file;
 				}
 			}
 			runtimePack = null;
@@ -288,8 +331,61 @@ namespace ICSharpCode.Decompiler.Metadata
 
 		public static string FindDotNetExeDirectory()
 		{
+			return FindDotNetExeDirectory(CandidateDotNetDirectories(Environment.GetEnvironmentVariable));
+		}
+
+		/// <summary>
+		/// Where to look for the dotnet executable, in the order the .NET host uses when it starts a
+		/// framework-dependent app: DOTNET_ROOT (optionally suffixed with the process architecture),
+		/// then the default install locations; PATH, which the host never consults, comes last. A
+		/// single-file or Native AOT app resolves framework facades through this, so it has to land
+		/// on the installation a framework-dependent build of it would run on, including on a machine
+		/// where dotnet is installed but not on PATH.
+		/// </summary>
+		internal static IEnumerable<string> CandidateDotNetDirectories(Func<string, string> getEnvironmentVariable)
+		{
+			foreach (var name in new[] { "DOTNET_ROOT_" + RuntimeInformation.ProcessArchitecture.ToString().ToUpperInvariant(), "DOTNET_ROOT" })
+			{
+				string root = getEnvironmentVariable(name);
+				if (!string.IsNullOrEmpty(root))
+					yield return root;
+			}
+			if (Environment.OSVersion.Platform == PlatformID.Unix)
+			{
+				string installLocation = null;
+				try
+				{
+					if (File.Exists("/etc/dotnet/install_location"))
+						installLocation = File.ReadLines("/etc/dotnet/install_location").FirstOrDefault()?.Trim();
+				}
+				catch (IOException)
+				{
+				}
+				catch (UnauthorizedAccessException)
+				{
+				}
+				if (!string.IsNullOrEmpty(installLocation))
+					yield return installLocation;
+				yield return "/usr/share/dotnet";
+				yield return "/usr/lib/dotnet";
+				yield return "/usr/local/share/dotnet";
+			}
+			else
+			{
+				yield return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet");
+			}
+			string path = getEnvironmentVariable("PATH");
+			if (path != null)
+			{
+				foreach (var item in path.Split(Path.PathSeparator))
+					yield return item;
+			}
+		}
+
+		internal static string FindDotNetExeDirectory(IEnumerable<string> candidateDirectories)
+		{
 			string dotnetExeName = (Environment.OSVersion.Platform == PlatformID.Unix) ? "dotnet" : "dotnet.exe";
-			foreach (var item in Environment.GetEnvironmentVariable("PATH").Split(Path.PathSeparator))
+			foreach (var item in candidateDirectories)
 			{
 				try
 				{

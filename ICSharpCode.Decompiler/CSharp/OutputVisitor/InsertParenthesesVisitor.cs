@@ -55,10 +55,12 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			Shift,          // << >>
 			Additive,       // binary + -
 			Multiplicative, // * / %
+			With,           // C# 9 with expression
 			Switch,         // C# 8 switch expression
 			Range,          // ..
 			Unary,
 			QueryOrLambda,
+			PostUnary,      // post ++/--
 			NullableRewrap,
 			Primary
 		}
@@ -81,6 +83,7 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 				{
 					case UnaryOperatorType.PostDecrement:
 					case UnaryOperatorType.PostIncrement:
+						return PrecedenceLevel.PostUnary;
 					case UnaryOperatorType.NullConditional:
 					case UnaryOperatorType.SuppressNullableWarning:
 						return PrecedenceLevel.Primary;
@@ -154,6 +157,8 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			}
 			if (expr is SwitchExpression)
 				return PrecedenceLevel.Switch;
+			if (expr is WithInitializerExpression)
+				return PrecedenceLevel.With;
 			if (expr is IsExpression || expr is AsExpression)
 				return PrecedenceLevel.RelationalAndTypeTesting;
 			if (expr is ConditionalExpression || expr is DirectionExpression)
@@ -226,10 +231,28 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 		public override void VisitUnaryOperatorExpression(UnaryOperatorExpression unaryOperatorExpression)
 		{
 			ParenthesizeIfRequired(unaryOperatorExpression.Expression, GetPrecedence(unaryOperatorExpression));
+			if (unaryOperatorExpression.Operator == UnaryOperatorType.Minus && IsNegativePrimitive(unaryOperatorExpression.Expression))
+				Parenthesize(unaryOperatorExpression.Expression);
 			UnaryOperatorExpression? child = unaryOperatorExpression.Expression as UnaryOperatorExpression;
 			if (child != null && InsertParenthesesForReadability)
 				Parenthesize(child);
 			base.VisitUnaryOperatorExpression(unaryOperatorExpression);
+		}
+
+		static bool IsNegativePrimitive(Expression expression)
+		{
+			if (expression is not PrimitiveExpression primitive || primitive.Value == null)
+				return false;
+			return primitive.Value switch {
+				sbyte value => value < 0,
+				short value => value < 0,
+				int value => value < 0,
+				long value => value < 0,
+				float value => value < 0,
+				double value => value < 0,
+				decimal value => value < 0,
+				_ => false
+			};
 		}
 
 		public override void VisitCastExpression(CastExpression castExpression)
@@ -237,7 +260,7 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			// Even in readability mode, don't parenthesize casts of casts.
 			if (!(castExpression.Expression is CastExpression))
 			{
-				ParenthesizeIfRequired(castExpression.Expression, InsertParenthesesForReadability ? PrecedenceLevel.NullableRewrap : PrecedenceLevel.Unary);
+				ParenthesizeIfRequired(castExpression.Expression, InsertParenthesesForReadability ? PrecedenceLevel.PostUnary : PrecedenceLevel.Unary);
 			}
 			// There's a nasty issue in the C# grammar: cast expressions including certain operators are ambiguous in some cases
 			// "(int)-1" is fine, but "(A)-b" is not a cast.
@@ -309,14 +332,14 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			{
 				if (InsertParenthesesForReadability)
 				{
-					ParenthesizeIfRequired(binaryOperatorExpression.Left, PrecedenceLevel.NullableRewrap);
+					ParenthesizeIfRequired(binaryOperatorExpression.Left, PrecedenceLevel.PostUnary);
 					if (GetBinaryOperatorType(binaryOperatorExpression.Right) == BinaryOperatorType.NullCoalescing)
 					{
 						ParenthesizeIfRequired(binaryOperatorExpression.Right, precedence);
 					}
 					else
 					{
-						ParenthesizeIfRequired(binaryOperatorExpression.Right, PrecedenceLevel.NullableRewrap);
+						ParenthesizeIfRequired(binaryOperatorExpression.Right, PrecedenceLevel.PostUnary);
 					}
 				}
 				else
@@ -374,7 +397,7 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			if (InsertParenthesesForReadability)
 			{
 				// few people know the precedence of 'is', so always put parentheses in nice-looking mode.
-				ParenthesizeIfRequired(isExpression.Expression, PrecedenceLevel.NullableRewrap);
+				ParenthesizeIfRequired(isExpression.Expression, PrecedenceLevel.PostUnary);
 			}
 			else
 			{
@@ -388,7 +411,7 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			if (InsertParenthesesForReadability)
 			{
 				// few people know the precedence of 'as', so always put parentheses in nice-looking mode.
-				ParenthesizeIfRequired(asExpression.Expression, PrecedenceLevel.NullableRewrap);
+				ParenthesizeIfRequired(asExpression.Expression, PrecedenceLevel.PostUnary);
 			}
 			else
 			{
@@ -445,9 +468,9 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			if (InsertParenthesesForReadability && !IsConditionalRefExpression(conditionalExpression))
 			{
 				// Precedence of ?: can be confusing; so always put parentheses in nice-looking mode.
-				ParenthesizeIfRequired(conditionalExpression.Condition, PrecedenceLevel.NullableRewrap);
-				ParenthesizeIfRequired(conditionalExpression.TrueExpression, PrecedenceLevel.NullableRewrap);
-				ParenthesizeIfRequired(conditionalExpression.FalseExpression, PrecedenceLevel.NullableRewrap);
+				ParenthesizeIfRequired(conditionalExpression.Condition, PrecedenceLevel.PostUnary);
+				ParenthesizeIfRequired(conditionalExpression.TrueExpression, PrecedenceLevel.PostUnary);
+				ParenthesizeIfRequired(conditionalExpression.FalseExpression, PrecedenceLevel.PostUnary);
 			}
 			else
 			{
@@ -475,8 +498,10 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			{
 				Parenthesize(assignmentExpression);
 			}
-			// assignment is right-associative
-			ParenthesizeIfRequired(assignmentExpression.Left, PrecedenceLevel.Assignment + 1);
+			// assignment is right-associative. A ref-conditional target (cond ? ref a : ref b)
+			// has conditional precedence and would otherwise re-parse as cond ? ref a : (ref b = value),
+			// so the target needs precedence above ?: to keep its parentheses.
+			ParenthesizeIfRequired(assignmentExpression.Left, PrecedenceLevel.Conditional + 1);
 			HandleAssignmentRHS(assignmentExpression.Right);
 			base.VisitAssignmentExpression(assignmentExpression);
 		}
@@ -542,9 +567,24 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			base.VisitNamedExpression(namedExpression);
 		}
 
+		public override void VisitWithInitializerExpression(WithInitializerExpression withInitializerExpression)
+		{
+			ParenthesizeIfRequired(withInitializerExpression.Expression, PrecedenceLevel.With);
+			if (InsertParenthesesForReadability && withInitializerExpression.Expression is SwitchExpression)
+				Parenthesize(withInitializerExpression.Expression);
+			base.VisitWithInitializerExpression(withInitializerExpression);
+		}
+
 		public override void VisitSwitchExpression(SwitchExpression switchExpression)
 		{
-			ParenthesizeIfRequired(switchExpression.Expression, PrecedenceLevel.Switch + 1);
+			if (InsertParenthesesForReadability)
+			{
+				ParenthesizeIfRequired(switchExpression.Expression, PrecedenceLevel.PostUnary + 1);
+			}
+			else
+			{
+				ParenthesizeIfRequired(switchExpression.Expression, PrecedenceLevel.Switch);
+			}
 			base.VisitSwitchExpression(switchExpression);
 		}
 	}

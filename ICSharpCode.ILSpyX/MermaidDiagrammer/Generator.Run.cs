@@ -17,11 +17,14 @@
 // DEALINGS IN THE SOFTWARE.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 using ICSharpCode.Decompiler.Documentation;
 using ICSharpCode.ILSpyX.MermaidDiagrammer.Extensions;
@@ -30,6 +33,19 @@ namespace ICSharpCode.ILSpyX.MermaidDiagrammer
 {
 	partial class GenerateHtmlDiagrammer
 	{
+		internal static string RenderTemplate(string template, ClassDiagrammer model, string modelJson)
+		{
+			return Regex.Replace(template, @"\{\{(?:SourceAssemblyName|SourceAssemblyVersion|BuilderVersion|RepoUrl|Model)\}\}", match => match.Value switch {
+				"{{SourceAssemblyName}}" => WebUtility.HtmlEncode(model.SourceAssemblyName),
+				"{{SourceAssemblyVersion}}" => WebUtility.HtmlEncode(model.SourceAssemblyVersion),
+				"{{BuilderVersion}}" => WebUtility.HtmlEncode(DecompilerVersionInfo.FullVersionWithCommitHash),
+				"{{RepoUrl}}" => WebUtility.HtmlEncode(RepoUrl),
+				// The default JSON encoder escapes HTML-sensitive characters while preserving valid JSON.
+				"{{Model}}" => modelJson,
+				_ => match.Value
+			});
+		}
+
 		public void Run()
 		{
 			var assemblyPath = Assembly;
@@ -56,38 +72,42 @@ namespace ICSharpCode.ILSpyX.MermaidDiagrammer
 
 		private string SerializeModel(ClassDiagrammer diagrammer)
 		{
-			object jsonModel = new {
+			/* convert collections to dictionaries for easier access in ES using
+			 * for (let [key, value] of Object.entries(dictionary)) */
+			var model = new DiagrammerModel(
 				diagrammer.OutsideReferences,
-
-				/* convert collections to dictionaries for easier access in ES using
-				 * for (let [key, value] of Object.entries(dictionary)) */
-				TypesByNamespace = diagrammer.TypesByNamespace.ToDictionary(ns => ns.Key,
-					ns => ns.Value.ToDictionary(t => t.Id, t => t))
-			};
+				diagrammer.TypesByNamespace.ToDictionary(ns => ns.Key, ns => ns.Value.ToDictionary(t => t.Id, t => t)));
+			string modelJson = JsonSerializer.Serialize(model, DiagrammerJsonContext.Default.DiagrammerModel);
 
 			// wrap model including the data required for doing the template replacement in a JS build task
 			if (JsonOnly)
 			{
-				jsonModel = new {
+				var bundle = new DiagrammerBundle(
 					diagrammer.SourceAssemblyName,
 					diagrammer.SourceAssemblyVersion,
-					BuilderVersion = DecompilerVersionInfo.FullVersionWithCommitHash,
+					DecompilerVersionInfo.FullVersionWithCommitHash,
 					RepoUrl,
-					// pre-serialize to a string so that we don't have to re-serialize it in the JS build task
-					Model = Serialize(jsonModel)
-				};
+					// pre-serialized so that the JS build task does not have to re-serialize it
+					modelJson);
+				return JsonSerializer.Serialize(bundle, DiagrammerJsonContext.Default.DiagrammerBundle);
 			}
 
-			return Serialize(jsonModel);
+			return modelJson;
 		}
 
-		private static JsonSerializerOptions serializerOptions = new() {
-			WriteIndented = true,
-			// avoid outputting null properties unnecessarily
-			DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-		};
+		/// <summary>The JSON model the diagrammer's script works with.</summary>
+		internal sealed record DiagrammerModel(
+			Dictionary<string, string> OutsideReferences,
+			Dictionary<string, Dictionary<string, ClassDiagrammer.Type>> TypesByNamespace);
 
-		private static string Serialize(object json) => JsonSerializer.Serialize(json, serializerOptions);
+		/// <summary>The JSON-only output: the pre-serialized model plus the values a JS build task
+		/// substitutes into the HTML template.</summary>
+		internal sealed record DiagrammerBundle(
+			string SourceAssemblyName,
+			string SourceAssemblyVersion,
+			string BuilderVersion,
+			string RepoUrl,
+			string Model);
 
 		private void GenerateOutput(string assemblyPath, ClassDiagrammer model)
 		{
@@ -111,12 +131,7 @@ namespace ICSharpCode.ILSpyX.MermaidDiagrammer
 			{
 				var htmlTemplate = EmbeddedResource.ReadText("template.html");
 
-				var html = htmlTemplate
-					.Replace("{{SourceAssemblyName}}", model.SourceAssemblyName)
-					.Replace("{{SourceAssemblyVersion}}", model.SourceAssemblyVersion)
-					.Replace("{{BuilderVersion}}", DecompilerVersionInfo.FullVersionWithCommitHash)
-					.Replace("{{RepoUrl}}", RepoUrl)
-					.Replace("{{Model}}", modelJson);
+				var html = RenderTemplate(htmlTemplate, model, modelJson);
 
 				File.WriteAllText(Path.Combine(outputFolder, "index.html"), html);
 
@@ -133,5 +148,14 @@ namespace ICSharpCode.ILSpyX.MermaidDiagrammer
 				File.WriteAllText(Path.Combine(outputFolder, "excluded types.txt"), excludedTypes);
 			}
 		}
+	}
+
+	// Source-generated so the serializer needs no runtime reflection: Native AOT turns reflection-based
+	// System.Text.Json off, and trimming would strip the model's property getters.
+	[JsonSourceGenerationOptions(WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+	[JsonSerializable(typeof(GenerateHtmlDiagrammer.DiagrammerModel))]
+	[JsonSerializable(typeof(GenerateHtmlDiagrammer.DiagrammerBundle))]
+	internal partial class DiagrammerJsonContext : JsonSerializerContext
+	{
 	}
 }

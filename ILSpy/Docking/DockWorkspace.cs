@@ -84,6 +84,15 @@ namespace ICSharpCode.ILSpy.Docking
 		/// behaviour (e.g. ShowOptionsCommand).</summary>
 		public IDocumentDock? Documents => factory.Documents;
 
+		/// <summary>
+		/// Whether decompiles started in this workspace record their transform steps. Set on the UI
+		/// thread by whoever displays them and copied into each run's <see cref="DecompilationOptions"/>,
+		/// so a background decompile never samples live view state - and every tab, including ones
+		/// opened later, records the same way. A step index only means anything against a run
+		/// recorded like the one the index was taken from.
+		/// </summary>
+		public bool RecordSteps { get; set; }
+
 		public IRelayCommand NavigateBackCommand { get; }
 		public IRelayCommand NavigateForwardCommand { get; }
 		public IRelayCommand<NavigationEntry> NavigateToHistoryCommand { get; }
@@ -193,11 +202,11 @@ namespace ICSharpCode.ILSpy.Docking
 					factory.InitLayout(Layout);
 			}
 
+			// A selection change reaches ShowSelectedNode through OnAssemblyTreePropertyChanged:
+			// the model raises SelectedItem whenever the selection settles, including once at the
+			// end of a bulk edit. Subscribing to SelectedItems.CollectionChanged as well would run
+			// it a second time, and once per node during a bulk edit.
 			assemblyTreeModel.PropertyChanged += OnAssemblyTreePropertyChanged;
-			assemblyTreeModel.SelectedItems.CollectionChanged += (_, _) => {
-				if (!syncingTreeFromActiveTab)
-					ShowSelectedNode();
-			};
 			languageService.PropertyChanged += OnLanguagePropertyChanged;
 
 			ToolPaneMenuItems = toolPaneRegistry.Panes
@@ -224,7 +233,7 @@ namespace ICSharpCode.ILSpy.Docking
 				documentsNotify.PropertyChanged += OnDocumentsPropertyChanged;
 			// Close orphaned carve-out tabs when their assembly is removed. The persistent
 			// MainTab slot is left alone — its content will swap to whatever the user selects
-			// next via the assembly tree. Mirrors WPF's DockWorkspace.CurrentAssemblyList_Changed.
+			// next via the assembly tree.
 			ICSharpCode.ILSpy.Util.MessageBus<ICSharpCode.ILSpy.Util.CurrentAssemblyListChangedEventArgs>.Subscribers
 				+= OnAssemblyListChanged;
 			ICSharpCode.ILSpy.AppEnv.AppLog.Mark("DockWorkspace ctor exited");
@@ -234,20 +243,22 @@ namespace ICSharpCode.ILSpy.Docking
 		{
 			var inner = e.Inner;
 
-			// On Reset (assembly list wholesale-cleared), drop ALL history — every entry is
-			// stale by definition. Mirrors WPF's assemblyList_CollectionChanged.
-			if (inner.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset)
-			{
-				PruneHistoryAfterAssemblyListChange(removed: null);
+			// A Move carries the moved entry in OldItems, but the list only got reordered.
+			if (inner.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Move)
 				return;
-			}
 
-			if (inner.OldItems is not { Count: > 0 } oldItems)
-				return;
-			var removed = new HashSet<ICSharpCode.ILSpyX.LoadedAssembly>(
-				oldItems.OfType<ICSharpCode.ILSpyX.LoadedAssembly>());
-			if (removed.Count == 0)
-				return;
+			// On Reset the list was cleared wholesale: every entry is stale by definition, and
+			// `removed == null` below stands for "all of them".
+			HashSet<ICSharpCode.ILSpyX.LoadedAssembly>? removed = null;
+			if (inner.Action != System.Collections.Specialized.NotifyCollectionChangedAction.Reset)
+			{
+				if (inner.OldItems is not { Count: > 0 } oldItems)
+					return;
+				removed = new HashSet<ICSharpCode.ILSpyX.LoadedAssembly>(
+					oldItems.OfType<ICSharpCode.ILSpyX.LoadedAssembly>());
+				if (removed.Count == 0)
+					return;
+			}
 
 			PruneHistoryAfterAssemblyListChange(removed);
 
@@ -268,7 +279,7 @@ namespace ICSharpCode.ILSpy.Docking
 					var owner = n.AncestorsAndSelf().OfType<TreeNodes.AssemblyTreeNode>().LastOrDefault();
 					if (owner is null)
 						continue;
-					if (removed.Contains(owner.LoadedAssembly))
+					if (removed == null || removed.Contains(owner.LoadedAssembly))
 						anyTouchesRemoved = true;
 					else
 						anyAlive = true;
@@ -596,7 +607,9 @@ namespace ICSharpCode.ILSpy.Docking
 			suppressHistoryRecording = true;
 			try
 			{
-				if (factory.Documents?.VisibleDockables is { } docs && docs.Contains(target.Tab))
+				// Bring the entry's tab to the front (a no-op for the already-active tab, so the active
+				// pane does not move to the document on every navigation).
+				if (factory.Documents is { VisibleDockables: { } docs } && docs.Contains(target.Tab))
 					factory.SetActiveDockable(target.Tab);
 				if (target is TreeNodeEntry treeNode)
 				{
@@ -645,17 +658,15 @@ namespace ICSharpCode.ILSpy.Docking
 			}
 		}
 
-		void OnNavigateRequested(ReferenceSegment segment)
+		void OnNavigateRequested(object? sender, NavigateRequestedEventArgs e)
 		{
 			// Hyperlink click in the decompiler view: resolve the segment's reference to a tree
 			// node and select it. Falls through silently when we don't know how to model the
 			// reference (only types/members/EntityReferences are supported today).
-			if (segment.Reference == null)
-				return;
 			// EntityReferences with a non-"decompile" protocol (e.g. metadata://) get a first
 			// pass through registered IProtocolHandler exports. The first handler returning a
 			// non-null node wins; if none match we fall through to the default resolver.
-			if (segment.Reference is ICSharpCode.ILSpy.EntityReference entity
+			if (e.Reference is ICSharpCode.ILSpy.EntityReference entity
 				&& entity.Protocol != "decompile")
 			{
 				var module = entity.ResolveAssembly(assemblyTreeModel.AssemblyList!);
@@ -666,15 +677,23 @@ namespace ICSharpCode.ILSpy.Docking
 						var resolved = handler.Resolve(entity.Protocol, module, entity.Handle, out _);
 						if (resolved != null)
 						{
-							assemblyTreeModel.SelectedItem = resolved;
+							if (e.InNewTabPage)
+								OpenNodeInNewTab(resolved);
+							else
+								assemblyTreeModel.SelectedItem = resolved;
 							return;
 						}
 					}
 				}
 			}
-			var node = assemblyTreeModel.FindTreeNode(segment.Reference);
+			var node = assemblyTreeModel.FindTreeNode(e.Reference);
 			if (node != null)
-				assemblyTreeModel.SelectedItem = node;
+			{
+				if (e.InNewTabPage)
+					OpenNodeInNewTab(node);
+				else
+					assemblyTreeModel.SelectedItem = node;
+			}
 		}
 
 		static IEnumerable<Commands.IProtocolHandler> TryGetProtocolHandlers()
@@ -712,8 +731,7 @@ namespace ICSharpCode.ILSpy.Docking
 		/// the tree isn't rebuilt and the SelectedItem reference is preserved, so the
 		/// normal selection-change cascade would no-op and the editor would keep stale
 		/// decompiled text. Resetting <c>lastShownNodes</c> defeats the
-		/// dedup short-circuit inside <see cref="ShowSelectedNode"/>. Mirrors WPF's
-		/// <c>RefreshDecompiledView()</c> call.
+		/// dedup short-circuit inside <see cref="ShowSelectedNode"/>.
 		/// </summary>
 		public void ForceRefreshActiveTab()
 		{
@@ -777,6 +795,16 @@ namespace ICSharpCode.ILSpy.Docking
 			if (nodes.Length == 0)
 			{
 				lastShownNodes = null;
+				return;
+			}
+			var activeAssemblies = new HashSet<ICSharpCode.ILSpyX.LoadedAssembly>(
+				assemblyTreeModel.AssemblyList?.GetAssemblies() ?? []);
+			if (nodes.Any(n => n.AncestorsAndSelf()
+				.OfType<AssemblyTreeNode>()
+				.Any(a => !IsActiveAssemblyOrPackageEntry(a.LoadedAssembly, activeAssemblies))))
+			{
+				lastShownNodes = null;
+				ClearActiveDecompilerTab();
 				return;
 			}
 			// SelectedItems.CollectionChanged and SelectedItem PropertyChanged both fan into
@@ -849,6 +877,17 @@ namespace ICSharpCode.ILSpy.Docking
 				ActivateMainTabIfNeeded(main);
 		}
 
+		static bool IsActiveAssemblyOrPackageEntry(ICSharpCode.ILSpyX.LoadedAssembly assembly,
+			HashSet<ICSharpCode.ILSpyX.LoadedAssembly> activeAssemblies)
+		{
+			for (var current = assembly; current != null; current = current.ParentBundle)
+			{
+				if (activeAssemblies.Contains(current))
+					return true;
+			}
+			return false;
+		}
+
 		// The "exactly one preview tab" rule: tree selections always route to the single preview
 		// ("the One"), tracked by factory.MainTab. Reuse it wherever it sits -- even if a frozen
 		// tab is currently active, ActivateMainTabIfNeeded brings it forward -- as long as it is
@@ -887,17 +926,14 @@ namespace ICSharpCode.ILSpy.Docking
 		}
 
 		// Brings MainTab to the front of the documents dock so the just-updated content is
-		// what the user sees. No-op when MainTab is already active, when there's no
-		// documents dock, or when a Back/Forward navigation is in flight (ApplyNavigationTarget
-		// has already chosen which tab to activate, including possibly a sibling tab — our
-		// activation would override that intent).
+		// what the user sees. No-op when there's no documents dock, or when a Back/Forward
+		// navigation is in flight (ApplyNavigationTarget has already chosen which tab to activate,
+		// including possibly a sibling tab -- our activation would override that intent).
 		void ActivateMainTabIfNeeded(ContentTabPage main)
 		{
 			if (suppressHistoryRecording)
 				return;
-			if (factory.Documents is not { } docs)
-				return;
-			if (ReferenceEquals(docs.ActiveDockable, main))
+			if (factory.Documents is null)
 				return;
 			factory.SetActiveDockable(main);
 		}
@@ -1026,6 +1062,15 @@ namespace ICSharpCode.ILSpy.Docking
 		public DecompilerTabPageModel? ActiveDecompilerTab
 			=> factory.MainTab?.Content as DecompilerTabPageModel is { IsStaticContent: false } d ? d : null;
 
+		public void ClearActiveDecompilerTab()
+		{
+			if (ActiveDecompilerTab is not { } tab)
+				return;
+			tab.ClearContent();
+			if (factory.MainTab is { } main)
+				main.SourceNode = null;
+		}
+
 		/// <summary>
 		/// Forwards to <see cref="DecompilerTabPageModel.RunWithCancellation"/> on the active
 		/// decompiler tab. Convenience wrapper used by long-running commands (Create Diagram,
@@ -1145,6 +1190,29 @@ namespace ICSharpCode.ILSpy.Docking
 			};
 			OpenNewTab(content);
 			content.ShowText(output);
+		}
+
+		/// <summary>
+		/// Shows the supplied pre-rendered text output in the one tab kept for <paramref name="title"/>,
+		/// in place of what that tab showed before. Used for a report that grows over the session
+		/// (composition errors), so that it does not pile up tabs. Without
+		/// <paramref name="activate"/> the tab is added or updated behind the active document.
+		/// </summary>
+		public void ShowTextInSingletonTab(string title, TextView.AvaloniaEditTextOutput output, bool activate)
+		{
+			ArgumentNullException.ThrowIfNull(output);
+			if (factory.Documents is not { } docs)
+				return;
+			if (!singletonTabs.TryGetValue("report:" + title, out var tab))
+			{
+				var content = new TextView.DecompilerTabPageModel { Language = languageService.CurrentLanguage, Title = title };
+				singletonTabs["report:" + title] = tab = new ContentTabPage { Content = content, IsPreview = false };
+			}
+			if (docs.VisibleDockables?.Contains(tab) != true)
+				factory.AddDockable(docs, tab);
+			if (activate)
+				factory.ActivateAndFocus(docs, tab);
+			((TextView.DecompilerTabPageModel)tab.Content!).ShowText(output);
 		}
 
 		void ExecuteShowSearch()

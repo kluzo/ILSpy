@@ -32,6 +32,7 @@ using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Transforms;
 using ICSharpCode.Decompiler.DebugInfo;
+using ICSharpCode.Decompiler.Documentation;
 using ICSharpCode.Decompiler.Instrumentation;
 using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.Semantics;
@@ -50,8 +51,6 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 	/// </summary>
 	public class WholeProjectDecompiler : IProjectInfoProvider
 	{
-		const int maxSegmentLength = 255;
-
 		#region Settings
 		/// <summary>
 		/// Gets the setting this instance uses for decompiling.
@@ -91,7 +90,11 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 
 		public IAssemblyReferenceClassifier AssemblyReferenceClassifier { get; }
 
+		public IDecompilerTypeSystem? TypeSystem { get; private set; }
+
 		public IDebugInfoProvider? DebugInfoProvider { get; }
+
+		public IDocumentationProvider? DocumentationProvider { get; set; }
 
 		/// <summary>
 		/// The MSBuild ProjectGuid to use for the new project.
@@ -151,6 +154,7 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 
 		// per-run members
 		HashSet<string> directories = new HashSet<string>(Platform.FileNameComparer);
+		readonly Dictionary<string, int> resourceFileNames = new Dictionary<string, int>(Platform.FileNameComparer);
 		readonly List<DecompilerException> errors = new List<DecompilerException>();
 		readonly IProjectFileWriter projectWriter;
 
@@ -242,7 +246,7 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 
 		public async Task DecompileProjectAsync(MetadataFile file, string targetDirectory, CancellationToken cancellationToken = default(CancellationToken))
 		{
-			string projectFileName = Path.Combine(targetDirectory, CleanUpFileName(file.Name, ".csproj"));
+			string projectFileName = Path.Combine(targetDirectory, PathUtilities.CleanUpFileName(file.Name, ".csproj"));
 			using (var writer = CreateFile(projectFileName))
 			{
 				await DecompileProjectAsync(file, targetDirectory, writer, cancellationToken);
@@ -269,6 +273,7 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 			{
 				TargetDirectory = targetDirectory;
 				directories.Clear();
+				resourceFileNames.Clear();
 				errors.Clear();
 				var resources = RecordingErrors(WriteResourceFilesInProject(file), file, "resource files").ToList();
 				resourceFileCount = resources.Count;
@@ -285,7 +290,10 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 					File.Copy(StrongNameKeyFile, Path.Combine(targetDirectory, Path.GetFileName(StrongNameKeyFile)), overwrite: true);
 				}
 
-				projectWriter.Write(projectFileWriter, this, files, file);
+				using (AssemblyResolver.BeginSnapshot())
+				{
+					projectWriter.Write(projectFileWriter, this, files, file);
+				}
 
 				string platformName = module != null ? TargetServices.GetPlatformName(module) : "AnyCPU";
 				return new ProjectId(platformName, ProjectGuid, ProjectTypeGuids.CSharpWindows);
@@ -334,6 +342,7 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 		{
 			var decompiler = new CSharpDecompiler(ts, Settings);
 			decompiler.DebugInfoProvider = DebugInfoProvider;
+			decompiler.DocumentationProvider = DocumentationProvider;
 			decompiler.AstTransforms.Add(new EscapeInvalidIdentifiers());
 			decompiler.AstTransforms.Add(new RemoveCLSCompliantAttribute());
 			return decompiler;
@@ -365,6 +374,7 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 			var progressReporter = ProgressIndicator;
 			var progress = new DecompilationProgress { TotalUnits = files.Count, Title = "Exporting project..." };
 			DecompilerTypeSystem ts = await DecompilerTypeSystem.CreateAsync(module, AssemblyResolver, Settings);
+			TypeSystem = ts;
 			var missingFiles = new ConcurrentBag<string>();
 			var workList = new HashSet<TypeDefinitionHandle>();
 			var processedTypes = new HashSet<TypeDefinitionHandle>();
@@ -397,23 +407,26 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 
 			string GetFileFileNameForHandle(TypeDefinitionHandle h)
 			{
-				var type = metadata.GetTypeDefinition(h);
-				string file = CleanUpFileName(metadata.GetString(type.Name), ".cs");
-				string ns = metadata.GetString(type.Namespace);
-				if (string.IsNullOrEmpty(ns))
+				// A code-behind class belongs to the document it completes: WPF tooling expects
+				// MainWindow.xaml.cs beside MainWindow.xaml, and treats a stray MainWindow.cs
+				// elsewhere in the tree as an unrelated file.
+				foreach (var partialType in partialTypes)
 				{
-					return file;
-				}
-				else
-				{
-					string dir = Settings.UseNestedDirectoriesForNamespaces ? CleanUpPath(ns) : CleanUpDirectoryName(ns);
-					if (directories.Add(dir))
+					if (partialType.DeclaringTypeDefinitionHandle == h && partialType.CompanionFileName != null)
 					{
-						var path = Path.Combine(TargetDirectory, dir);
-						CreateDirectory(path);
+						string companionDirectory = Path.GetDirectoryName(partialType.CompanionFileName)!;
+						if (!string.IsNullOrEmpty(companionDirectory) && directories.Add(companionDirectory))
+							CreateDirectory(Path.Combine(TargetDirectory, companionDirectory));
+						return partialType.CompanionFileName + ".cs";
 					}
-					return Path.Combine(dir, file);
 				}
+
+				var type = metadata.GetTypeDefinition(h);
+				string fileName = GetProjectFileNameForType(metadata.GetString(type.Namespace), metadata.GetString(type.Name), ".cs");
+				string directory = Path.GetDirectoryName(fileName)!;
+				if (!string.IsNullOrEmpty(directory) && directories.Add(directory))
+					CreateDirectory(Path.Combine(TargetDirectory, directory));
+				return fileName;
 			}
 
 			void ProcessFiles(List<IGrouping<string, TypeDefinitionHandle>> files)
@@ -519,7 +532,7 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 				List<ProjectItemInfo> items;
 				try
 				{
-					items = WriteResourceFileInProject(r).ToList();
+					items = WriteResourceFileInProject(module, r).ToList();
 				}
 				catch (Exception ex) when (!(ex is OperationCanceledException))
 				{
@@ -535,7 +548,7 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 			}
 		}
 
-		IEnumerable<ProjectItemInfo> WriteResourceFileInProject(Resource r)
+		IEnumerable<ProjectItemInfo> WriteResourceFileInProject(MetadataFile module, Resource r)
 		{
 			Stream? stream = r.TryOpenStream();
 			if (stream == null)
@@ -552,18 +565,35 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 					var resourcesFile = new ResourcesFile(stream);
 					if (resourcesFile.AllEntriesAreStreams())
 					{
+						bool entryNamesAreEscaped = IsWpfGeneratedResourceContainer(r.Name);
 						foreach (var (name, value) in resourcesFile)
 						{
-							string fileName = SanitizeFileName(name);
+							string fileName = ReserveResourceFileName(PathUtilities.SanitizeProjectResourcePath(entryNamesAreEscaped ? Uri.UnescapeDataString(name) : name));
 							string? dirName = Path.GetDirectoryName(fileName);
-							if (!string.IsNullOrEmpty(dirName) && directories.Add(dirName))
-							{
-								CreateDirectory(Path.Combine(TargetDirectory, dirName));
-							}
 							Stream entryStream = (Stream)value!;
 							entryStream.Position = 0;
-							individualResources.AddRange(
-								WriteResourceToFile(fileName, name, entryStream));
+							try
+							{
+								// Inside the recovery, because an entry named after a directory another
+								// entry needs makes this throw, and that must cost the one entry rather
+								// than every entry left in the container.
+								if (!string.IsNullOrEmpty(dirName) && !directories.Contains(dirName))
+								{
+									CreateDirectory(Path.Combine(TargetDirectory, dirName));
+									directories.Add(dirName);
+								}
+								foreach (var item in WriteResourceToFile(fileName, name, entryStream))
+								{
+									individualResources.Add(entryNamesAreEscaped ? ToWpfProjectItem(item, name) : item);
+								}
+							}
+							catch (Exception ex) when (!(ex is OperationCanceledException))
+							{
+								// One entry nobody can decode - a BAML stream carrying characters XML
+								// cannot represent, say - costs that entry, not every other entry
+								// sharing the container with it.
+								RecordError(ex as DecompilerException ?? new DecompilerException(module, $"Error writing resource '{name}'", ex));
+							}
 						}
 						decodedIntoIndividualFiles = true;
 					}
@@ -590,7 +620,7 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 				else
 				{
 					stream.Position = 0;
-					string fileName = GetFileNameForResource(r.Name);
+					string fileName = ReserveResourceFileName(GetProjectFileNameForResource(r.Name));
 					foreach (var entry in WriteResourceToFile(fileName, r.Name, stream))
 					{
 						yield return entry;
@@ -599,7 +629,7 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 			}
 			else
 			{
-				string fileName = GetFileNameForResource(r.Name);
+				string fileName = ReserveResourceFileName(GetProjectFileNameForResource(r.Name));
 				using (FileStream fs = new FileStream(Path.Combine(TargetDirectory, fileName), FileMode.Create, FileAccess.Write))
 				{
 					stream.Position = 0;
@@ -642,11 +672,86 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 			return new[] { new ProjectItemInfo("EmbeddedResource", fileName).With("LogicalName", resourceName) };
 		}
 
-		string GetFileNameForResource(string fullName)
+		/// <summary>
+		/// Adjusts a project item produced from an entry of a WPF-generated ".g.resources" container
+		/// so that rebuilding the exported project puts the entry back under its original resource
+		/// ID. The file on disk cannot carry that ID - it is sanitized, and the ID is escaped - so
+		/// the item pins it with a LogicalName holding the decoded name: the WPF build tasks
+		/// lower-case and escape the LogicalName again, arriving back at the original ID. Entries
+		/// that no handler turned into some other item type are WPF Resource items; leaving them as
+		/// EmbeddedResource would rebuild them into a manifest resource of their own instead of
+		/// putting them into ".g.resources".
+		/// </summary>
+		static ProjectItemInfo ToWpfProjectItem(ProjectItemInfo item, string escapedEntryName)
+		{
+			string logicalName = Uri.UnescapeDataString(escapedEntryName);
+			if (item.FileName.EndsWith(".xaml", StringComparison.OrdinalIgnoreCase))
+			{
+				// A decompiled BAML page is written as .xaml, and the build derives the .baml
+				// extension of the resource ID from the Page item type, not from the LogicalName.
+				logicalName = Path.ChangeExtension(logicalName, ".xaml");
+			}
+			var result = item with {
+				ItemType = item.ItemType == "EmbeddedResource" ? "Resource" : item.ItemType
+			};
+			result.AdditionalProperties ??= new Dictionary<string, string>();
+			result.AdditionalProperties["LogicalName"] = logicalName;
+			return result;
+		}
+
+		/// <summary>
+		/// Claims <paramref name="fileName"/> for one resource, appending "_2", "_3", ... until the
+		/// name is free. Sanitizing is not injective - "a+b/logo.png" and "a&amp;b/logo.png" both come out
+		/// as "a_b/logo.png" - and the writers create files with FileMode.Create, so without this the
+		/// entries after the first are lost silently, and an assembly can be built to make that happen
+		/// to as many of them as it likes. The exported project keeps the true name in the item's
+		/// LogicalName, so the file on disk only has to be unique, not faithful.
+		/// </summary>
+		string ReserveResourceFileName(string fileName)
+		{
+			if (!resourceFileNames.TryGetValue(fileName, out int lastSuffix))
+			{
+				resourceFileNames.Add(fileName, 1);
+				return fileName;
+			}
+			// Resuming the count where the last collision on this name left off keeps the export
+			// linear in the number of colliding entries; restarting at 2 each time would make it
+			// quadratic, which is worth something when the count is the assembly's to choose.
+			string candidate;
+			do
+			{
+				candidate = PathUtilities.AppendFileNameSuffix(fileName, ++lastSuffix);
+			}
+			while (resourceFileNames.ContainsKey(candidate));
+			resourceFileNames[fileName] = lastSuffix;
+			resourceFileNames.Add(candidate, 1);
+			return candidate;
+		}
+
+		/// <summary>
+		/// WPF's build tasks put every Page and Resource item into "&lt;AssemblyName&gt;.g.resources"
+		/// (and into "&lt;AssemblyName&gt;.g.&lt;culture&gt;.resources" in satellite assemblies), keyed by
+		/// the item's relative path, lower-cased and URI-escaped: a folder named "My Images" becomes
+		/// "my%20images". Those escapes are not part of the name and have to be decoded before the
+		/// name is displayed or turned into a file name, otherwise "my%20images/logo.png" lands
+		/// in a directory called "my_20images". No other
+		/// container has escaped names: a percent sign there is part of the entry name.
+		/// </summary>
+		public static bool IsWpfGeneratedResourceContainer(string resourceName)
+		{
+			const string extension = ".resources";
+			if (!resourceName.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+				return false;
+			string name = resourceName.Substring(0, resourceName.Length - extension.Length);
+			return name.EndsWith(".g", StringComparison.OrdinalIgnoreCase)
+				|| name.Substring(0, Math.Max(0, name.LastIndexOf('.'))).EndsWith(".g", StringComparison.OrdinalIgnoreCase);
+		}
+
+		string GetProjectFileNameForResource(string fullName)
 		{
 			// Clean up the name first and ensure the length does not exceed the maximum length
 			// supported by the OS.
-			fullName = SanitizeFileName(fullName);
+			fullName = PathUtilities.SanitizeRelativePath(fullName);
 			// The purpose of the below algorithm is to "maximize" the directory name and "minimize" the file name.
 			// That is, a full name of the form "Namespace1.Namespace2{...}.NamespaceN.ResourceName" is split such that
 			// the directory part Namespace1\Namespace2\... reuses as many existing directories as
@@ -665,7 +770,8 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 					break;
 				}
 			}
-			return fileName;
+			// Flattening joins segments with dots, so only the final name shows what build tools see.
+			return PathUtilities.MakeInertForBuildTools(fileName);
 		}
 		#endregion
 
@@ -732,10 +838,13 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 		const int RT_ICON = 3;
 		const int RT_GROUP_ICON = 14;
 
-		unsafe static byte[]? CreateApplicationIcon(Win32ResourceDirectory resources)
+		internal unsafe static byte[]? CreateApplicationIcon(Win32ResourceDirectory resources)
 		{
+			// idReserved, idType and idCount; sizeof(GRPICONDIR) also counts the entries placeholder.
+			const int headerSize = 3 * sizeof(ushort);
+
 			var iconGroup = resources.Find(new Win32ResourceName(RT_GROUP_ICON))?.FirstDirectory()?.FirstData()?.Data;
-			if (iconGroup == null)
+			if (iconGroup == null || iconGroup.Length < headerSize)
 				return null;
 
 			var iconDir = resources.Find(new Win32ResourceName(RT_ICON));
@@ -747,11 +856,16 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 			fixed (byte* pIconGroupData = iconGroup)
 			{
 				var pIconGroup = (GRPICONDIR*)pIconGroupData;
+				int iconCount = pIconGroup->idCount;
+				// idCount is file-controlled; a group that announces more entries than its data holds
+				// would have the loops below read past the end of the array.
+				if (iconCount > (iconGroup.Length - headerSize) / sizeof(GRPICONDIRENTRY))
+					return null;
+
 				writer.Write(pIconGroup->idReserved);
 				writer.Write(pIconGroup->idType);
 				writer.Write(pIconGroup->idCount);
 
-				int iconCount = pIconGroup->idCount;
 				uint offset = (2 * 3) + ((uint)iconCount * 0x10);
 				for (int i = 0; i < iconCount; i++)
 				{
@@ -850,227 +964,89 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 		}
 		#endregion
 
-		/// <summary>
-		/// Cleans up a node name for use as a file name.
-		/// </summary>
+		/// <summary>Sanitizes a single filename.</summary>
+		[Obsolete("Use PathUtilities.CleanUpFileName instead.")]
 		public static string CleanUpFileName(string text, string? extension)
-		{
-			if (string.IsNullOrEmpty(extension) || extension.StartsWith("."))
-				text = $"{text}{extension}";
-			else
-				text = $"{text}.{extension}";
+			=> PathUtilities.CleanUpFileName(text, extension);
 
-			return CleanUpName(text, separateAtDots: false, treatAsFileName: !string.IsNullOrEmpty(extension), treatAsPath: false);
-		}
-
-		/// <summary>
-		/// Removes invalid characters from file names and reduces their length,
-		/// but keeps file extensions and path structure intact.
-		/// </summary>
+		/// <summary>Sanitizes a resource path for project export.</summary>
+		[Obsolete("Use PathUtilities.SanitizeProjectResourcePath instead.")]
 		public static string SanitizeFileName(string fileName)
-		{
-			return CleanUpName(fileName, separateAtDots: false, treatAsFileName: true, treatAsPath: true);
-		}
+			=> PathUtilities.SanitizeProjectResourcePath(fileName);
 
-		/// <summary>
-		/// Cleans up a node name for use as a file system name. If <paramref name="separateAtDots"/> is active,
-		/// dots are seen as segment separators. Each segment is limited to maxSegmentLength characters.
-		/// If <paramref name="treatAsFileName"/> is active, we check for file a extension and try to preserve it,
-		/// if it's valid.
-		/// </summary>
-		static string CleanUpName(string text, bool separateAtDots, bool treatAsFileName, bool treatAsPath)
-		{
-			string? extension = null;
-			int currentSegmentLength = 0;
-			// Extract extension from the end of the name, if valid
-			if (treatAsFileName)
-			{
-				// Check if input is a file name, i.e., has a valid extension
-				// If yes, preserve extension and append it at the end.
-				// But only, if the extension length does not exceed maxSegmentLength,
-				// if that's the case we just give up and treat the extension no different
-				// from the file name.
-				int lastDot = text.LastIndexOf('.');
-				if (lastDot >= 0 && text.Length - lastDot < maxSegmentLength)
-				{
-					string originalText = text;
-					extension = text.Substring(lastDot);
-					text = text.Remove(lastDot);
-					foreach (var c in extension)
-					{
-						if (!(char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.'))
-						{
-							// extension contains an invalid character, therefore cannot be a valid extension.
-							extension = null;
-							text = originalText;
-							break;
-						}
-					}
-				}
-			}
-			// Remove anything that could be confused with a rooted path.
-			int pos = text.IndexOf(':');
-			if (pos > 0)
-				text = text.Substring(0, pos);
-			text = text.Trim();
-			// Remove generics
-			pos = text.IndexOf('`');
-			if (pos > 0)
-			{
-				text = text.Substring(0, pos).Trim();
-			}
-			// Whitelist allowed characters, replace everything else:
-			StringBuilder b = new StringBuilder(text.Length + (extension?.Length ?? 0));
-			bool countBytes = !RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
-			int segmentStart = 0;
-			int baseNameEnd = -1;
-			foreach (var c in text)
-			{
-				if (char.IsLetterOrDigit(c) || c == '-' || c == '_')
-				{
-					unsafe
-					{
-						currentSegmentLength += countBytes ? Encoding.UTF8.GetByteCount(&c, 1) : 1;
-					}
-					// if the current segment exceeds maxSegmentLength characters,
-					// skip until the end of the segment.
-					if (currentSegmentLength <= maxSegmentLength)
-						b.Append(c);
-				}
-				else if (c == '.' && b.Length > 0 && b[^1] != '.')
-				{
-					currentSegmentLength++;
-					if (separateAtDots)
-					{
-						// The dot ends the current segment.
-						EscapeReservedFileSystemName(b, segmentStart, baseNameEnd);
-						b.Append('.');
-						segmentStart = b.Length;
-						baseNameEnd = -1;
-						// Reset length at end of segment.
-						currentSegmentLength = 0;
-					}
-					else if (currentSegmentLength <= maxSegmentLength)
-					{
-						// The first dot ends the segment's base name, the part Windows
-						// device-name parsing looks at.
-						if (baseNameEnd < 0)
-							baseNameEnd = b.Length;
-						b.Append('.'); // allow dot, but never two in a row
-					}
-				}
-				else if (treatAsPath && (c is '/' or '\\') && currentSegmentLength > 0)
-				{
-					// if we treat this as a file name, we've started a new segment
-					EscapeReservedFileSystemName(b, segmentStart, baseNameEnd);
-					b.Append(Path.DirectorySeparatorChar);
-					segmentStart = b.Length;
-					baseNameEnd = -1;
-					currentSegmentLength = 0;
-				}
-				else
-				{
-					if (char.IsHighSurrogate(c))
-					{
-						// only add one replacement character for surrogate pairs
-						continue;
-					}
-
-					currentSegmentLength++;
-					// if the current segment exceeds maxSegmentLength characters,
-					// skip until the end of the segment.
-					if (currentSegmentLength <= maxSegmentLength)
-						b.Append('-');
-				}
-			}
-			if (b.Length == 0)
-				b.Append('-');
-			EscapeReservedFileSystemName(b, segmentStart, baseNameEnd);
-			string name = b.ToString();
-			if (extension != null)
-			{
-				// make sure that adding the extension to the filename
-				// does not exceed maxSegmentLength.
-				// trim the name, if necessary.
-				if (name.Length + extension.Length > maxSegmentLength)
-					name = name.Remove(name.Length - extension.Length);
-				name += extension;
-			}
-
-			if (name == ".")
-				return "_";
-			else
-				return name;
-		}
-
-		/// <summary>
-		/// Cleans up a node name for use as a directory name.
-		/// </summary>
+		/// <summary>Sanitizes a single directory name.</summary>
+		[Obsolete("Use PathUtilities.CleanUpDirectoryName instead.")]
 		public static string CleanUpDirectoryName(string text)
-		{
-			return CleanUpName(text, separateAtDots: false, treatAsFileName: false, treatAsPath: false);
-		}
+			=> PathUtilities.CleanUpDirectoryName(text);
 
+		/// <summary>Converts a namespace into a relative directory path.</summary>
+		[Obsolete("Use PathUtilities.NamespaceToDirectoryPath instead.")]
 		public static string CleanUpPath(string text)
-		{
-			return CleanUpName(text, separateAtDots: true, treatAsFileName: false, treatAsPath: true)
-				.Replace('.', Path.DirectorySeparatorChar);
-		}
+			=> PathUtilities.NamespaceToDirectoryPath(text);
 
 		/// <summary>
-		/// Appends an underscore to the segment [<paramref name="segmentStart"/>..) of
-		/// <paramref name="b"/> if its base name (the part before <paramref name="baseNameEnd"/>,
-		/// or the whole segment when there was no dot) is a reserved Windows device name
-		/// (CON, PRN, AUX, NUL, COM1-9, LPT1-9): "con" becomes "con_" and "con.txt" becomes
-		/// "con_.txt". Windows device-name parsing ignores everything after the first dot, so the
-		/// underscore must be inserted before it, not appended at the end.
+		/// The path of a file belonging to a type: the namespace becomes directories or one
+		/// flattened directory name, depending on
+		/// <see cref="DecompilerSettings.UseNestedDirectoriesForNamespaces"/>. Everything a type
+		/// owns - its C# file and the XAML document it is the code-behind of - goes here, so the
+		/// two end up next to each other.
 		/// </summary>
-		static void EscapeReservedFileSystemName(StringBuilder b, int segmentStart, int baseNameEnd)
+		/// <remarks>The returned project item path is protected from implicit MSBuild processing.</remarks>
+		public static string GetProjectFileNameForType(string @namespace, string typeName, string extension,
+			bool useNestedDirectoriesForNamespaces)
 		{
-			if (baseNameEnd < 0)
-				baseNameEnd = b.Length;
-			int baseNameLength = baseNameEnd - segmentStart;
-			// All reserved names are 3 or 4 characters long; checking the length first avoids
-			// allocating a substring for segments that cannot be reserved anyway.
-			if (baseNameLength is 3 or 4 && IsReservedFileSystemName(b.ToString(segmentStart, baseNameLength)))
-				b.Insert(baseNameEnd, '_');
+			string file = PathUtilities.CleanUpFileName(typeName, extension);
+			if (string.IsNullOrEmpty(@namespace))
+				return file;
+			string directory = useNestedDirectoriesForNamespaces
+				? PathUtilities.NamespaceToDirectoryPath(@namespace)
+				: PathUtilities.CleanUpDirectoryName(@namespace);
+			return Path.Combine(directory, file);
 		}
 
-		static bool IsReservedFileSystemName(string name)
+		/// <summary>Returns the project item path for a type.</summary>
+		[Obsolete("Use GetProjectFileNameForType instead.")]
+		public static string GetFileNameForType(string @namespace, string typeName, string extension,
+			bool useNestedDirectoriesForNamespaces)
+			=> GetProjectFileNameForType(@namespace, typeName, extension, useNestedDirectoriesForNamespaces);
+
+		/// <summary>Returns the project item path for a type using the current settings.</summary>
+		protected string GetProjectFileNameForType(string @namespace, string typeName, string extension)
 		{
-			switch (name.ToUpperInvariant())
-			{
-				case "AUX":
-				case "COM1":
-				case "COM2":
-				case "COM3":
-				case "COM4":
-				case "COM5":
-				case "COM6":
-				case "COM7":
-				case "COM8":
-				case "COM9":
-				case "CON":
-				case "LPT1":
-				case "LPT2":
-				case "LPT3":
-				case "LPT4":
-				case "LPT5":
-				case "LPT6":
-				case "LPT7":
-				case "LPT8":
-				case "LPT9":
-				case "NUL":
-				case "PRN":
-					return true;
-				default:
-					return false;
-			}
+			return GetProjectFileNameForType(@namespace, typeName, extension, Settings.UseNestedDirectoriesForNamespaces);
+		}
+
+		/// <summary>Returns the project item path for a type using the current settings.</summary>
+		[Obsolete("Use GetProjectFileNameForType instead.")]
+		protected string GetFileNameForType(string @namespace, string typeName, string extension)
+		{
+			return GetProjectFileNameForType(@namespace, typeName, extension);
 		}
 
 		public static bool CanUseSdkStyleProjectFormat(MetadataFile module)
 		{
 			return TargetServices.DetectTargetFramework(module).Moniker != null;
+		}
+
+		/// <summary>
+		/// Determines whether the XAML file whose root object is <paramref name="rootType"/> belongs
+		/// into an MSBuild &lt;ApplicationDefinition&gt; item instead of a &lt;Page&gt; item.
+		/// The WPF markup compiler generates the program entry point from the application definition,
+		/// so a module that has no entry point of its own - a library that happens to contain an
+		/// <c>Application</c> subclass - must not get one.
+		/// </summary>
+		public static bool IsApplicationDefinition(ITypeDefinition? rootType, MetadataFile? module)
+		{
+			if (rootType == null)
+				return false;
+			if (module is not PEFile { Reader.PEHeaders.CorHeader.EntryPointTokenOrRelativeVirtualAddress: not 0 })
+				return false;
+			foreach (var baseType in rootType.GetNonInterfaceBaseTypes())
+			{
+				if (baseType.FullName == "System.Windows.Application")
+					return true;
+			}
+			return false;
 		}
 	}
 

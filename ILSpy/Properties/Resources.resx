@@ -243,6 +243,9 @@ Are you sure you want to continue?</value>
   <data name="ClearAssemblyList" xml:space="preserve">
     <value>Clear assembly list</value>
   </data>
+  <data name="ClearDocumentationLinkOrigins" xml:space="preserve">
+	  <value>Clear allowed documentation link hosts</value>
+	</data>
   <data name="Close" xml:space="preserve">
     <value>Close</value>
   </data>
@@ -284,9 +287,6 @@ Are you sure you want to continue?</value>
   </data>
   <data name="DEBUGDisassemble" xml:space="preserve">
     <value>DEBUG -- Disassemble All</value>
-  </data>
-  <data name="DEBUGDumpPDBAsXML" xml:space="preserve">
-    <value>DEBUG -- Dump PDB as XML</value>
   </data>
   <data name="DebugSteps" xml:space="preserve">
     <value>Debug Steps</value>
@@ -438,6 +438,9 @@ Are you sure you want to continue?</value>
   <data name="DecompilerSettings.FSpecificOptions" xml:space="preserve">
     <value>F#-specific options</value>
   </data>
+  <data name="DecompilerSettings.FieldKeyword" xml:space="preserve">
+    <value>Use the 'field' keyword in property accessors</value>
+  </data>
   <data name="DecompilerSettings.FileScopedNamespaces" xml:space="preserve">
     <value>Use file-scoped namespace declarations</value>
   </data>
@@ -482,6 +485,9 @@ Are you sure you want to continue?</value>
   </data>
   <data name="DecompilerSettings.IsUnmanagedAttributeOnTypeParametersShouldBeReplacedWithUnmanagedConstraints" xml:space="preserve">
     <value>IsUnmanagedAttribute on type parameters should be replaced with 'unmanaged' constraints</value>
+  </data>
+  <data name="DecompilerSettings.LambdaOptionalAndParamsParameters" xml:space="preserve">
+    <value>'params' and optional parameters in lambdas</value>
   </data>
   <data name="DecompilerSettings.NativeIntegers" xml:space="preserve">
     <value>Use nint/nuint types</value>
@@ -575,6 +581,9 @@ Are you sure you want to continue?</value>
   </data>
   <data name="DecompilerSettings.UnsignedRightShift" xml:space="preserve">
     <value>Unsigned right shift (&gt;&gt;&gt;)</value>
+  </data>
+  <data name="DecompilerSettings.UseDefaultLiterals" xml:space="preserve">
+    <value>Use "default" literals without an explicit type</value>
   </data>
   <data name="DecompilerSettings.UseDiscards" xml:space="preserve">
     <value>Use discards</value>
@@ -684,6 +693,15 @@ Are you sure you want to continue?</value>
   <data name="DisplaySettingsPanel_Theme" xml:space="preserve">
     <value>Theme:</value>
   </data>
+  <data name="DocumentationLinkAllowOrigin" xml:space="preserve">
+    <value>Always allow links from this host</value>
+  </data>
+  <data name="DocumentationLinkConfirmationMessage" xml:space="preserve">
+    <value>This documentation link will be opened outside ILSpy. Continue?</value>
+  </data>
+  <data name="DocumentationLinkConfirmationTitle" xml:space="preserve">
+    <value>Open Documentation Link</value>
+  </data>
   <data name="Download" xml:space="preserve">
     <value>Download</value>
   </data>
@@ -695,6 +713,9 @@ Are you sure you want to continue?</value>
   </data>
   <data name="EnableFoldingBlocksBraces" xml:space="preserve">
     <value>Enable folding on all blocks in braces</value>
+  </data>
+  <data name="EnableMultipleRowsInTabStrip" xml:space="preserve">
+    <value>Enable multiple rows in tab strip</value>
   </data>
   <data name="EnableWordWrap" xml:space="preserve">
     <value>Enable word wrap</value>
@@ -762,8 +783,8 @@ Are you sure you want to continue?</value>
   <data name="HighlightMatchingBraces" xml:space="preserve">
     <value>Highlight matching braces</value>
   </data>
-  <data name="HighlightMemberReferences" xml:space="preserve">
-    <value>Single-click highlights member references (Ctrl+Click navigates)</value>
+  <data name="HighlightSymbolsUnderCaret" xml:space="preserve">
+    <value>Highlight symbols under caret</value>
   </data>
   <data name="ILSpyAboutPageTxt" xml:space="preserve">
     <value>ILSpyAboutPage.txt</value>
@@ -801,6 +822,9 @@ Are you sure you want to continue?</value>
   <data name="LoadAssembliesThatWereLoadedInTheLastInstance" xml:space="preserve">
     <value>Load assemblies that were loaded in the last instance.</value>
   </data>
+  <data name="LoadPreviousAssembliesOnStartup" xml:space="preserve">
+    <value>Load previously open assemblies on startup</value>
+  </data>
   <data name="Loading" xml:space="preserve">
     <value>Loading...</value>
   </data>
@@ -819,11 +843,17 @@ Are you sure you want to continue?</value>
   <data name="Misc" xml:space="preserve">
     <value>Misc</value>
   </data>
+  <data name="MouseWheelTogglesTabStripRows" xml:space="preserve">
+    <value>Mouse wheel scroll toggles single/multiple row tab strip</value>
+  </data>
   <data name="NETFrameworkVersion" xml:space="preserve">
     <value>.NET version </value>
   </data>
   <data name="Name" xml:space="preserve">
     <value>Name</value>
+  </data>
+  <data name="NavigateOnCtrlClick" xml:space="preserve">
+    <value>Navigate on Ctrl+Click</value>
   </data>
   <data name="Navigation" xml:space="preserve">
     <value>Navigation</value>
@@ -832,11 +862,17 @@ Are you sure you want to continue?</value>
     <value>Navigation failed because the target is hidden or a compiler-generated class.
 Please disable all filters that might hide the item (i.e. activate "View &gt; Show internal types and members") and try again.</value>
   </data>
+  <data name="NavigationTargetNotFound" xml:space="preserve">
+    <value>Could not find '{0}' in the assemblies that were opened:</value>
+  </data>
   <data name="NewList" xml:space="preserve">
     <value>New list</value>
   </data>
   <data name="NewTab" xml:space="preserve">
     <value>New Tab</value>
+  </data>
+  <data name="NoSettingsMatch" xml:space="preserve">
+    <value>No settings match '{0}'</value>
   </data>
   <data name="NuGetFeedAuthors" xml:space="preserve">
     <value>Author(s):</value>
@@ -1069,6 +1105,9 @@ Do you want to continue?</value>
   <data name="SearchPane_Search" xml:space="preserve">
     <value>Search</value>
   </data>
+  <data name="SearchSettings" xml:space="preserve">
+    <value>Search settings</value>
+  </data>
   <data name="Searching" xml:space="preserve">
     <value>Searching...</value>
   </data>
@@ -1182,6 +1221,9 @@ Do you want to continue?</value>
   </data>
   <data name="StyleTheWindowTitleBar" xml:space="preserve">
     <value>Style the window title bar</value>
+  </data>
+  <data name="TabOptions" xml:space="preserve">
+    <value>Tab options</value>
   </data>
   <data name="TabSize" xml:space="preserve">
     <value>Tab size:</value>

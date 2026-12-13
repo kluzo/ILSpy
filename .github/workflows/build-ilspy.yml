@@ -11,7 +11,7 @@ permissions:
 
 env:
   DOTNET_SDK_VERSION: '11.0.x'
-  DOTNET_SDK_QUALITY: 'preview'
+  DOTNET_SDK_QUALITY: 'ga'
   StagingDirectory: buildartifacts
 
 jobs:
@@ -44,13 +44,13 @@ jobs:
     - run: mkdir -p $env:StagingDirectory
       
 
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
         fetch-depth: 0
         persist-credentials: false
 
-    - uses: actions/setup-dotnet@v6
+    - uses: actions/setup-dotnet@v6.1.0
       with:
         dotnet-version: ${{ env.DOTNET_SDK_VERSION }}
         dotnet-quality: ${{ env.DOTNET_SDK_QUALITY }}
@@ -61,7 +61,7 @@ jobs:
         DOTNET_ROOT: ${{ runner.temp }}/.dotnet
 
     - name: Add msbuild to PATH
-      uses: microsoft/setup-msbuild@v3
+      uses: microsoft/setup-msbuild@v3.0.0
 
     - name: Install dotnet-format
       env:
@@ -83,37 +83,44 @@ jobs:
 
     - name: Restore the application
       run: >
-        dotnet restore ILSpy.sln
+        dotnet restore ILSpy.slnx
         /p:RestoreEnablePackagePruning=false
         /p:Configuration=${{ matrix.configuration }}
         /p:Platform="$env:BuildPlatform"
 
     - name: Build
       run: >
-        dotnet build ILSpy.sln --no-restore
+        dotnet build -mt ILSpy.slnx --no-restore
         -c ${{ matrix.configuration }}
-        /p:Platform="$env:BuildPlatform" /m
+        /p:Platform="$env:BuildPlatform"
 
     - name: Format check
-      run: dotnet-format whitespace --verify-no-changes --verbosity detailed ILSpy.sln
+      run: dotnet-format whitespace --verify-no-changes --verbosity detailed ILSpy.slnx
 
     - name: Execute unit tests
       id: unit-tests
+      # All test hosts of the solution run concurrently on a 4-core runner. Server GC (enabled by
+      # ICSharpCode.Decompiler.Tests for machines it has to itself) keeps that host at 100% CPU
+      # and starves the neighbours: the process-module walks in ILSpy.Tests.Windows blow their
+      # 60 s budget and ILSpy.Tests takes almost twice as long, while the decompiler suite itself
+      # gains little here. The environment variable overrides the runtimeconfig setting.
+      env:
+        DOTNET_gcServer: 0
       run: >
-        dotnet test --solution ilspy.sln
+        dotnet test --solution ILSpy.slnx
         --configuration ${{ matrix.configuration }}
         --no-build --report-trx
         --results-directory test-results/${{ matrix.configuration }}
 
     - name: Upload Test Logs
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       if: success() || failure()
       with:
         name: test-results-${{ matrix.configuration }}
         path: 'test-results/${{ matrix.configuration }}/*.trx'
 
     - name: Upload TestCases on test failure
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       if: failure() && steps.unit-tests.outcome == 'failure'
       with:
         name: testcases-${{ matrix.configuration }}
@@ -123,7 +130,7 @@ jobs:
     # The Windows build compiles the WPF XAML fixtures into this assembly as BAML resources.
     # Archiving it lets the BAML decompiler be exercised against real BAML on non-Windows hosts.
     - name: Upload BamlDecompiler test binaries
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       if: failure() && steps.unit-tests.outcome == 'failure'
       with:
         name: bamldecompiler-tests-${{ matrix.configuration }}
@@ -175,9 +182,9 @@ jobs:
     - name: Build Installer (x64 and arm64, framework-dependent)
       if: matrix.configuration == 'release'  
       run: |
-        dotnet msbuild ILSpy.Installer.sln /t:Restore /p:Configuration="Release" /p:Platform="Any CPU"
-        dotnet msbuild ILSpy.Installer.sln /p:Configuration="Release" /p:Platform="Any CPU"
-        dotnet msbuild ILSpy.Installer.sln /p:Configuration="Release" /p:Platform="Any CPU" /p:PlatformForInstaller="ARM64"
+        dotnet msbuild ILSpy.Installer.slnx /t:Restore /p:Configuration="Release" /p:Platform="Any CPU"
+        dotnet msbuild ILSpy.Installer.slnx /p:Configuration="Release" /p:Platform="Any CPU"
+        dotnet msbuild ILSpy.Installer.slnx /p:Configuration="Release" /p:Platform="Any CPU" /p:PlatformForInstaller="ARM64"
 
     - name: Build VS Extension (for VS 2022)
       if: matrix.configuration == 'release' && env.BuildAndPublishVsix == 'true'
@@ -192,7 +199,7 @@ jobs:
     # https://github.com/actions/upload-artifact
     - name: Upload VSIX (VS 2022) release build artifacts
       if: matrix.configuration == 'release' && env.BuildAndPublishVsix == 'true'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ILSpy VS Addin for VS 2022 ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (${{ matrix.configuration }})
         path: ILSpy.AddIn.VS2022\bin\${{ matrix.configuration }}\net472\*.vsix
@@ -200,7 +207,7 @@ jobs:
 
     - name: Upload Decompiler NuGet release build artifacts
       if: matrix.configuration == 'release'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ICSharpCode.Decompiler NuGet Package (${{ matrix.configuration }})
         path: ICSharpCode.Decompiler\bin\Release\ICSharpCode.Decompiler*.nupkg
@@ -215,7 +222,7 @@ jobs:
 
     - name: Upload ILSpyX NuGet release build artifacts
       if: matrix.configuration == 'release'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ICSharpCode.ILSpyX NuGet Package (${{ matrix.configuration }})
         path: ICSharpCode.ILSpyX\bin\Release\ICSharpCode.ILSpyX*.nupkg
@@ -230,7 +237,7 @@ jobs:
 
     - name: Upload BamlDecompiler NuGet release build artifacts
       if: matrix.configuration == 'release'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ICSharpCode.BamlDecompiler NuGet Package (${{ matrix.configuration }})
         path: ICSharpCode.BamlDecompiler\bin\Release\ICSharpCode.BamlDecompiler*.nupkg
@@ -244,7 +251,7 @@ jobs:
           --source https://nuget.pkg.github.com/${{ github.repository_owner }}
 
     - name: Upload zip binaries build artifacts
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ILSpy ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (${{ matrix.configuration }})
         path: ${{ env.StagingDirectory }}\ILSpy_binaries.zip
@@ -252,7 +259,7 @@ jobs:
 
     - name: Upload x64 self-contained zip (Release-only)
       if: matrix.configuration == 'release'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ILSpy self-contained x64 ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (${{ matrix.configuration }})
         path: ${{ env.StagingDirectory }}\ILSpy_selfcontained_x64.zip
@@ -260,7 +267,7 @@ jobs:
 
     - name: Upload arm64 framework-dependent zip (Release-only)
       if: matrix.configuration == 'release'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ILSpy arm64 ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (${{ matrix.configuration }})
         path: ${{ env.StagingDirectory }}\ILSpy_binaries_arm64.zip
@@ -268,7 +275,7 @@ jobs:
 
     - name: Upload x64 installer artifact
       if: matrix.configuration == 'release'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ILSpy Installer x64 ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (${{ matrix.configuration }})
         path: ILSpy.Installer\wix\*-x64.msi
@@ -276,7 +283,7 @@ jobs:
 
     - name: Upload arm64 installer artifact
       if: matrix.configuration == 'release'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ILSpy Installer arm64 ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (${{ matrix.configuration }})
         path: ILSpy.Installer\wix\*-arm64.msi
@@ -284,7 +291,7 @@ jobs:
 
     - name: Upload ilspycmd release build artifacts
       if: matrix.configuration == 'release'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ilspycmd dotnet tool (${{ matrix.configuration }})
         path: ICSharpCode.ILSpyCmd\bin\Release\ilspycmd*.nupkg
@@ -320,13 +327,13 @@ jobs:
     steps:
     - run: mkdir -p $env:StagingDirectory
 
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         submodules: true
         fetch-depth: 0
         persist-credentials: false
 
-    - uses: actions/setup-dotnet@v6
+    - uses: actions/setup-dotnet@v6.1.0
       with:
         dotnet-version: ${{ env.DOTNET_SDK_VERSION }}
         dotnet-quality: ${{ env.DOTNET_SDK_QUALITY }}
@@ -355,12 +362,11 @@ jobs:
         -c Release
         /p:Platform="Any CPU" /m
 
+    # ILSpy.Tests is serial per test host (one headless Avalonia session), so the script runs
+    # it as two concurrent hosts with disjoint filters; two because the heavier shard peaks
+    # at ~3 GB and these runners have 3-4 cores. Each shard writes its own TRX file here.
     - name: Execute UI tests
-      run: >
-        dotnet test --project ILSpy.Tests/ILSpy.Tests.csproj
-        --configuration Release
-        --no-build --report-trx
-        --results-directory test-results
+      run: ./runuitests.ps1 -Shards 2 -Configuration Release -ResultsDirectory test-results
 
     - name: Execute decompiler tests
       id: decompiler-tests
@@ -386,14 +392,14 @@ jobs:
         --results-directory test-results
 
     - name: Upload Test Logs
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       if: success() || failure()
       with:
         name: test-results-${{ matrix.platform }}
         path: 'test-results/*.trx'
 
     - name: Upload TestCases on test failure
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       if: failure() && steps.decompiler-tests.outcome == 'failure'
       with:
         name: testcases-${{ matrix.platform }}
@@ -415,32 +421,229 @@ jobs:
 
     - name: Upload zip build artifact (Linux)
       if: matrix.platform == 'linux'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
-        name: ILSpy Linux x64 ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (Release)
-        path: ${{ env.StagingDirectory }}/ILSpy_linux-x64_*.zip
+        name: ILSpy Linux ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (Release)
+        path: ${{ env.StagingDirectory }}/ILSpy_linux-*_*.zip
         if-no-files-found: error
 
     - name: Upload deb build artifact
       if: matrix.platform == 'linux'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
-        name: ILSpy Linux x64 deb ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (Release)
+        name: ILSpy Linux deb ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (Release)
         path: ${{ env.StagingDirectory }}/*.deb
         if-no-files-found: error
 
     - name: Upload rpm build artifact
       if: matrix.platform == 'linux'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
-        name: ILSpy Linux x64 rpm ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (Release)
+        name: ILSpy Linux rpm ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (Release)
         path: ${{ env.StagingDirectory }}/*.rpm
+        if-no-files-found: error
+
+    - name: Upload AppImage build artifact
+      if: matrix.platform == 'linux'
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: ILSpy Linux AppImage ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (Release)
+        path: ${{ env.StagingDirectory }}/*.AppImage
         if-no-files-found: error
 
     - name: Upload app bundle build artifact (macOS)
       if: matrix.platform == 'macos'
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: ILSpy macOS arm64 ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (Release)
         path: ${{ env.StagingDirectory }}/ILSpy_macos-arm64_*.zip
         if-no-files-found: error
+
+  # Evaluation of RID-specific ilspycmd tool packages: Native AOT for win-x64 and linux-x64, the
+  # framework-dependent "any" fallback, and the pointer package that ties them together (see the
+  # IlspyCmdRidPackages block in ICSharpCode.ILSpyCmd.csproj). Native AOT has to be compiled on a
+  # host running the target OS, hence one leg per RID; the Windows leg also packs the pointer and
+  # "any" packages and installs the tool through the pointer as the end-to-end check. The job does
+  # not depend on Build, so it adds no wall-clock time there. To publish a version to a feed, push
+  # ilspycmd.win-x64, ilspycmd.linux-x64 and ilspycmd.any first and the pointer package ilspycmd
+  # last: installing the pointer fails while a referenced RID package is missing.
+  IlspyCmdRidPackages:
+    name: ilspycmd RID packages (${{ matrix.rid }})
+    needs: Gate
+    if: needs.Gate.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025-vs2026
+            rid: win-x64
+            exe: ilspycmd.exe
+          - os: ubuntu-latest
+            rid: linux-x64
+            exe: ilspycmd
+    runs-on: ${{ matrix.os }}
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+    - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - uses: actions/setup-dotnet@v6.1.0
+      with:
+        dotnet-version: ${{ env.DOTNET_SDK_VERSION }}
+        dotnet-quality: ${{ env.DOTNET_SDK_QUALITY }}
+        cache: true
+        cache-dependency-path: '**/packages.lock.json'
+      env:
+        DOTNET_INSTALL_DIR: ${{ runner.temp }}/.dotnet
+        DOTNET_ROOT: ${{ runner.temp }}/.dotnet
+
+    - name: Get Version
+      id: version
+      run: |
+        ./BuildTools/ghactions-install.ps1
+        Get-ChildItem Env: | Where-Object {$_.Name -Match "^ILSPY_"} | %{ echo "$($_.Name)=$($_.Value)" } | Out-File -FilePath $Env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+    - name: Pack ${{ matrix.rid }} (Native AOT)
+      run: >
+        dotnet pack ICSharpCode.ILSpyCmd -c Release -r ${{ matrix.rid }}
+        -p:IlspyCmdRidPackages=true -p:RestoreEnablePackagePruning=false
+        -o ridpackages
+
+    - name: Pack pointer and framework-dependent fallback
+      if: matrix.rid == 'win-x64'
+      run: |
+        dotnet pack ICSharpCode.ILSpyCmd -c Release -p:IlspyCmdRidPackages=true -p:RestoreEnablePackagePruning=false -o ridpackages
+        dotnet pack ICSharpCode.ILSpyCmd -c Release -r any -p:IlspyCmdRidPackages=true -p:RestoreEnablePackagePruning=false -o ridpackages
+
+    - name: Smoke test the native binary
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        $version = (Get-Content VERSION).Trim()
+        [System.IO.Compression.ZipFile]::ExtractToDirectory("ridpackages/ilspycmd.${{ matrix.rid }}.$version.nupkg", "ridtool")
+        $exe = Resolve-Path "ridtool/tools/any/${{ matrix.rid }}/${{ matrix.exe }}"
+        if ($IsLinux) { chmod +x $exe }
+        $input = (Get-ChildItem ICSharpCode.Decompiler/bin/Release -Recurse -Filter ICSharpCode.Decompiler.dll | Select-Object -First 1).FullName
+        & $exe --version --disable-updatecheck
+        & $exe $input --list c --disable-updatecheck | Select-Object -First 3
+        & $exe $input -p -o smoke/project --disable-updatecheck
+        & $exe $input --generate-diagrammer -o smoke/diagrammer --disable-updatecheck
+        "project files: $((Get-ChildItem smoke/project -Recurse -File).Count), diagrammer files: $((Get-ChildItem smoke/diagrammer -Recurse -File).Count)"
+
+    - name: Install through the pointer package
+      if: matrix.rid == 'win-x64'
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        $version = (Get-Content VERSION).Trim()
+        # A dedicated config: the repo's NuGet.config uses package source mapping, which rejects --add-source.
+        Set-Content tooltest.nuget.config "<configuration><packageSources><clear /><add key=`"ridpackages`" value=`"$(Resolve-Path ridpackages)`" /></packageSources></configuration>"
+        dotnet tool install ilspycmd --tool-path tooltest --configfile tooltest.nuget.config --version $version
+        $shim = (Get-ChildItem tooltest -File -Filter 'ilspycmd*' | Select-Object -First 1).FullName
+        & $shim --version --disable-updatecheck
+
+    - name: Upload RID packages
+      uses: actions/upload-artifact@v7.0.2
+      with:
+        name: ilspycmd RID packages ${{ matrix.rid }} ${{ steps.version.outputs.ILSPY_VERSION_NUMBER }} (Release)
+        path: ridpackages/*.nupkg
+        if-no-files-found: error
+
+  # Native AOT gate for the ICSharpCode.Decompiler package (ICSharpCode.Decompiler.AotTest, in no
+  # solution). The publish roots the whole netstandard2.0 assembly and treats every ILC trim/AOT
+  # warning as an error, so a new reflection pattern anywhere in the decompiler fails here. A
+  # second publish leaves the decompiler unrooted, trimmed as it is in a consumer's app. Both
+  # native binaries and the managed build then decompile the same three inputs (a netstandard2.0,
+  # a .NET Framework and a net10.0 assembly) and their output has to match byte for byte; the
+  # native binaries run in invariant globalization mode and the managed build on ICU, so a
+  # culture-dependent output fails here too. Each run also checks that a DecompilerException
+  # thrown from a nested helper still names that helper (Native AOT keeps no reflection metadata
+  # for most frames). Linux only: the analysis is platform-independent, and the .NET Framework
+  # input exercises the resolver's non-Windows fallback, which finds framework facades through an
+  # installed shared framework rather than the runtime directory of the (native) host.
+  DecompilerAotGate:
+    name: Decompiler Native AOT gate
+    needs: Gate
+    if: needs.Gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+    - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - uses: actions/setup-dotnet@v6.1.0
+      with:
+        dotnet-version: ${{ env.DOTNET_SDK_VERSION }}
+        dotnet-quality: ${{ env.DOTNET_SDK_QUALITY }}
+        cache: true
+        cache-dependency-path: '**/packages.lock.json'
+      env:
+        DOTNET_INSTALL_DIR: ${{ runner.temp }}/.dotnet
+        DOTNET_ROOT: ${{ runner.temp }}/.dotnet
+
+    - name: Get Version
+      run: ./BuildTools/ghactions-install.ps1
+
+    - name: Publish (Native AOT, decompiler rooted, every ILC warning is an error)
+      run: >
+        dotnet publish ICSharpCode.Decompiler.AotTest -c Release -r linux-x64
+        -p:RestoreEnablePackagePruning=false -o aotgate/native
+
+    - name: Publish (Native AOT, decompiler trimmed like in a consumer app)
+      run: >
+        dotnet publish ICSharpCode.Decompiler.AotTest -c Release -r linux-x64
+        -p:RootDecompiler=false -p:RestoreEnablePackagePruning=false -o aotgate/native-trimmed
+
+    # Framework-dependent, so that the managed host resolves framework facades from the shared
+    # framework like the native host does (a self-contained host would find them in its own
+    # directory instead), and on ICU, while the native binaries run in invariant mode.
+    - name: Build (managed, for comparison)
+      run: >
+        dotnet build ICSharpCode.Decompiler.AotTest -c Release -p:PublishAot=false
+        -p:InvariantGlobalization=false -p:RestoreEnablePackagePruning=false -o aotgate/managed
+
+    - name: Compare native and managed output
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        $native = Resolve-Path aotgate/native/ICSharpCode.Decompiler.AotTest
+        $trimmed = Resolve-Path aotgate/native-trimmed/ICSharpCode.Decompiler.AotTest
+        $managed = Resolve-Path aotgate/managed/ICSharpCode.Decompiler.AotTest
+        $cache = (dotnet nuget locals global-packages -l) -replace '^global-packages: ', ''
+        $assemblies = @(
+          (Resolve-Path aotgate/managed/ICSharpCode.Decompiler.dll).Path,
+          "$cache/system.reflection.metadata/9.0.0/lib/net462/System.Reflection.Metadata.dll",
+          "$managed.dll")
+        foreach ($assembly in $assemblies) {
+          $name = [System.IO.Path]::GetFileNameWithoutExtension($assembly)
+          "=== $name"
+          & $native $assembly "aotgate/$name.native.cs"
+          & $trimmed $assembly "aotgate/$name.trimmed.cs"
+          & $managed $assembly "aotgate/$name.managed.cs"
+          $nativeHash = (Get-FileHash "aotgate/$name.native.cs").Hash
+          $trimmedHash = (Get-FileHash "aotgate/$name.trimmed.cs").Hash
+          $managedHash = (Get-FileHash "aotgate/$name.managed.cs").Hash
+          if ($nativeHash -ne $managedHash) { throw "native (rooted) and managed output differ for $name" }
+          if ($trimmedHash -ne $managedHash) { throw "native (trimmed) and managed output differ for $name" }
+          "identical: $((Get-Item "aotgate/$name.native.cs").Length) bytes"
+        }
+
+    - name: Upload decompiled output on failure
+      uses: actions/upload-artifact@v7.0.2
+      if: failure()
+      with:
+        name: decompiler-aot-gate-output
+        path: aotgate/*.cs
+        if-no-files-found: ignore

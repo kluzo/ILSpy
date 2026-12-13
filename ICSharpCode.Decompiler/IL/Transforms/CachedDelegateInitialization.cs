@@ -37,7 +37,6 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 				{
 					if (CachedDelegateInitializationWithField(inst))
 					{
-						block.Instructions.RemoveAt(i);
 						context.IndexOfFirstAlreadyTransformedInstruction = block.Instructions.Count;
 						continue;
 					}
@@ -95,13 +94,22 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 			if (!DelegateConstruction.MatchDelegateConstruction(value.UnwrapConv(ConversionKind.Invalid) as NewObj, out _, out _, out _, true))
 				return false;
 			var nextInstruction = inst.Parent.Children.ElementAtOrDefault(inst.ChildIndex + 1);
-			if (nextInstruction == null)
-				return false;
-			var usages = nextInstruction.Descendants.Where(i => i.MatchLdsFld(field)).ToArray();
+			var usages = nextInstruction?.Descendants.Where(i => i.MatchLdsFld(field)).ToArray() ?? [];
+			if (usages.Length == 0)
+			{
+				// A discarded method-group conversion ("_ = (Action)M;") caches the
+				// delegate without ever reading the cache back. Keep the conversion,
+				// which still allocates, and drop the caching around it.
+				context.Step("CachedDelegateInitializationWithField (unused)", inst);
+				inst.ReplaceWith(value);
+				context.EndStep(value);
+				return true;
+			}
 			if (usages.Length != 1)
 				return false;
 			context.Step("CachedDelegateInitializationWithField", inst);
 			usages[0].ReplaceWith(value);
+			((Block)inst.Parent).Instructions.RemoveAt(inst.ChildIndex);
 			context.EndStep(value);
 			return true;
 		}
@@ -169,8 +177,13 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 				return false;
 			if (!(stobj.Value is NewObj))
 				return false;
-			if (!stobj.Target.MatchLdsFlda(out var field1) || !ldobj.Target.MatchLdsFlda(out var field2) || !field1.Equals(field2))
+			if (!stobj.Target.MatchLdsFlda(out var field1)
+				|| !ldobj.Target.MatchLdsFlda(out var field2)
+				|| !field1.Equals(field2)
+				|| !field1.IsCompilerGeneratedOrIsInCompilerGeneratedClass())
+			{
 				return false;
+			}
 			if (!DelegateConstruction.MatchDelegateConstruction((NewObj)stobj.Value, out _, out _, out _, true))
 				return false;
 			context.Step("CachedDelegateInitializationRoslynInStaticWithLocal", inst);
@@ -201,8 +214,13 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 				return false;
 			if (!(stobj.Value is NewObj))
 				return false;
-			if (!stobj.Target.MatchLdFlda(out var _, out var field1) || !ldobj.Target.MatchLdFlda(out var __, out var field2) || !field1.Equals(field2))
+			if (!stobj.Target.MatchLdFlda(out var _, out var field1)
+				|| !ldobj.Target.MatchLdFlda(out var __, out var field2)
+				|| !field1.Equals(field2)
+				|| !field1.IsCompilerGeneratedOrIsInCompilerGeneratedClass())
+			{
 				return false;
+			}
 			if (!DelegateConstruction.MatchDelegateConstruction((NewObj)stobj.Value, out _, out _, out _, true))
 				return false;
 			context.Step("CachedDelegateInitializationRoslynWithLocal", inst);
@@ -242,6 +260,8 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 			{
 				return false;
 			}
+			if (!field1.IsCompilerGeneratedOrIsInCompilerGeneratedClass())
+				return false;
 			if (!inst.Condition.MatchCompEquals(out ILInstruction left, out ILInstruction right) || !right.MatchLdNull())
 				return false;
 			if (!ldobj.Match(left).Success)
@@ -266,6 +286,8 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 		bool CachedDelegateInitializationVBWithReturn(IfInstruction inst)
 		{
 			if (!inst.Condition.MatchCompNotEqualsNull(out var arg) || !arg.MatchLdsFld(out var field))
+				return false;
+			if (!field.IsCompilerGeneratedOrIsInCompilerGeneratedClass())
 				return false;
 			if (!inst.FalseInst.MatchNop())
 				return false;
@@ -315,6 +337,8 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 			{
 				return false;
 			}
+			if (!field1.IsCompilerGeneratedOrIsInCompilerGeneratedClass())
+				return false;
 			if (!inst.Condition.MatchCompNotEqualsNull(out ILInstruction left))
 				return false;
 			if (!ldobj.Match(left).Success)

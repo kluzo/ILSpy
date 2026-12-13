@@ -19,6 +19,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using System.Xml;
 using System.Xml.Linq;
@@ -37,6 +38,7 @@ using ICSharpCode.Decompiler.Documentation;
 using ICSharpCode.Decompiler.Output;
 using ICSharpCode.Decompiler.TypeSystem;
 
+using ICSharpCode.ILSpy.AppEnv;
 using ICSharpCode.ILSpy.Util;
 
 namespace ICSharpCode.ILSpy.TextView
@@ -48,8 +50,6 @@ namespace ICSharpCode.ILSpy.TextView
 	/// </summary>
 	public sealed class DocumentationRenderer
 	{
-		static readonly IBrush HyperlinkBrush = new SolidColorBrush(Color.FromRgb(0x00, 0x66, 0xCC));
-
 		readonly IAmbience ambience;
 		readonly FontFamily codeFont;
 		readonly double fontSize;
@@ -118,14 +118,18 @@ namespace ICSharpCode.ILSpy.TextView
 				VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
 				MaxHeight = maxHeight,
 			};
-			return new Border {
+			var border = new Border {
 				BorderThickness = new Thickness(1),
-				BorderBrush = new SolidColorBrush(Color.FromRgb(0xAA, 0xAA, 0xAA)),
-				Background = new SolidColorBrush(Color.FromRgb(0xFC, 0xFC, 0xFC)),
 				Padding = new Thickness(6),
 				MaxWidth = maxWidth,
 				Child = scroll,
 			};
+			// The signature text is coloured by the active highlighting theme, so the chrome
+			// must follow the same theme variant: dark-theme text on a fixed light fill is
+			// unreadable. DynamicResource-style bindings keep it in sync on theme switches.
+			border.Bind(Border.BackgroundProperty, border.GetResourceObservable("ILSpy.DocTooltipBackground"));
+			border.Bind(Border.BorderBrushProperty, border.GetResourceObservable("ILSpy.DocTooltipBorder"));
+			return border;
 		}
 
 		public void AddSignatureBlock(RichText signature)
@@ -136,9 +140,8 @@ namespace ICSharpCode.ILSpy.TextView
 
 			// Wrap rather than NoWrap so a signature wider than the popup's MaxWidth folds
 			// to multiple lines instead of being clipped at the right edge — the outer
-			// ScrollViewer disables horizontal scrolling, so NoWrap meant "the right half
-			// of long generic method signatures is invisible". WPF parity: the equivalent
-			// FlowDocument Paragraph wraps by default (Paragraph doesn't even support NoWrap).
+			// ScrollViewer disables horizontal scrolling, so NoWrap would leave the right
+			// half of long generic method signatures invisible.
 			var block = new SelectableTextBlock {
 				FontFamily = codeFont,
 				FontSize = fontSize,
@@ -161,7 +164,7 @@ namespace ICSharpCode.ILSpy.TextView
 			}
 			catch (XmlException)
 			{
-				// Malformed XML in the .xml file — ignore as WPF does.
+				// Malformed XML in the .xml file — ignore it rather than failing the tooltip.
 			}
 		}
 
@@ -393,8 +396,8 @@ namespace ICSharpCode.ILSpy.TextView
 		// embedded TextBlock inside an InlineUIContainer.
 		static TextBlock CreateLinkTextBlock()
 		{
+			// Foreground comes from the App.axaml "doc-link" style so it follows the theme.
 			return new TextBlock {
-				Foreground = HyperlinkBrush,
 				TextDecorations = TextDecorations.Underline,
 				Cursor = new Cursor(StandardCursorType.Hand),
 				// A null background makes the TextBlock hit-test invisible — clicks would
@@ -485,9 +488,11 @@ namespace ICSharpCode.ILSpy.TextView
 			{
 				if (element.Children.Count > 0)
 				{
-					AddLinkSpan(
-						() => MessageBus.Send(this, new NavigateToReferenceEventArgs(referencedEntity)),
-						element.Children);
+					AddLinkSpan(() => {
+						AppLog.Write(AppLog.Category.DocumentationLinks, () =>
+							$"Internal documentation link clicked entity={referencedEntity.FullName}");
+						MessageBus.Send(this, new NavigateToReferenceEventArgs(referencedEntity));
+					}, element.Children);
 				}
 				else
 				{
@@ -500,18 +505,29 @@ namespace ICSharpCode.ILSpy.TextView
 			}
 			else if (element.GetAttribute("href") is { } href)
 			{
-				if (Uri.TryCreate(href, UriKind.Absolute, out var uri))
+				if (IsWebLink(href, out var uri))
 				{
+					AppLog.Write(AppLog.Category.DocumentationLinks, () =>
+						$"Rendered external link href={href} uri={uri.AbsoluteUri}");
 					if (element.Children.Count > 0)
 					{
-						AddLinkSpan(() => OpenExternalUri(uri), element.Children);
+						AddLinkSpan(() => OpenExternalUriAsync(uri).HandleExceptions(), element.Children);
 					}
 					else
 					{
 						var linkText = CreateLinkTextBlock();
 						linkText.Text = href;
-						AddInline(CreateLink(linkText, () => OpenExternalUri(uri)));
+						AddInline(CreateLink(linkText, () => OpenExternalUriAsync(uri).HandleExceptions()));
 					}
+				}
+				else if (element.Children.Count > 0)
+				{
+					foreach (var child in element.Children)
+						AddDocumentationElement(child);
+				}
+				else
+				{
+					AddText(href);
 				}
 			}
 			else
@@ -521,12 +537,26 @@ namespace ICSharpCode.ILSpy.TextView
 			}
 		}
 
-		void OpenExternalUri(Uri uri)
+		static bool IsWebLink(string href, [NotNullWhen(true)] out Uri? uri)
 		{
+			return Uri.TryCreate(href, UriKind.Absolute, out uri)
+				&& (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
+		}
+
+		async System.Threading.Tasks.Task OpenExternalUriAsync(Uri uri)
+		{
+			AppLog.Write(AppLog.Category.DocumentationLinks, () =>
+				$"External link clicked uri={uri.AbsoluteUri}");
+			if (!await DocumentationLinkDialogs.ConfirmOpenAsync(uri))
+				return;
+
 			// The rendered view lives in a popup whose root is a TopLevel once shown, so
-			// the launcher is resolvable from any control of the tree.
-			if (TopLevel.GetTopLevel(rootStack) is { } topLevel)
-				topLevel.Launcher.LaunchUriAsync(uri).HandleExceptions();
+			// the launcher is normally resolvable from the control tree. Use the main window as a
+			// fallback because popup content can be detached while the confirmation dialog closes.
+			var launcher = TopLevel.GetTopLevel(rootStack)?.Launcher
+				?? AppEnv.UiContext.MainWindow?.Launcher;
+			if (launcher != null)
+				await launcher.LaunchUriAsync(uri);
 		}
 
 		public void AddInline(Inline inline)
@@ -708,8 +738,45 @@ namespace ICSharpCode.ILSpy.TextView
 				return;
 			string text = addedText.ToString();
 			addedText.Length = 0;
-			AddInline(new Run(text));
+			AddPlainTextWithLinks(text);
 			ignoreWhitespace = trim;
+		}
+
+		void AddPlainTextWithLinks(string text)
+		{
+			int outputPosition = 0;
+			int searchPosition = 0;
+			while (searchPosition < text.Length)
+			{
+				int start = text.IndexOf("http", searchPosition, StringComparison.OrdinalIgnoreCase);
+				if (start < 0)
+					break;
+				if (start > 0 && !char.IsWhiteSpace(text[start - 1]))
+				{
+					searchPosition = start + 4;
+					continue;
+				}
+				int end = start;
+				while (end < text.Length && !char.IsWhiteSpace(text[end]))
+					end++;
+				string candidate = text[start..end].TrimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}');
+				if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri)
+					|| (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+				{
+					searchPosition = start + 4;
+					continue;
+				}
+
+				if (start > outputPosition)
+					inlineCollection!.Add(new Run(text[outputPosition..start]));
+				var linkText = CreateLinkTextBlock();
+				linkText.Text = candidate;
+				inlineCollection!.Add(CreateLink(linkText, () => OpenExternalUriAsync(uri).HandleExceptions()));
+				outputPosition = start + candidate.Length;
+				searchPosition = end;
+			}
+			if (outputPosition < text.Length)
+				inlineCollection!.Add(new Run(text[outputPosition..]));
 		}
 	}
 }

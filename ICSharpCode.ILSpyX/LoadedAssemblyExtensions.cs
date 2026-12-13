@@ -21,6 +21,7 @@ using System.IO;
 
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.DebugInfo;
+using ICSharpCode.Decompiler.Documentation;
 using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.TypeSystem;
 
@@ -60,6 +61,26 @@ namespace ICSharpCode.ILSpyX
 			return GetLoadedAssembly(file).GetDebugInfoOrNull();
 		}
 
+		/// <summary>
+		/// Creates a documentation provider using a package-local XML sidecar when available, followed
+		/// by the ordinary filesystem and framework probing performed by <see cref="XmlDocLoader"/>.
+		/// </summary>
+		public static IDocumentationProvider? GetDocumentationProviderOrNull(this MetadataFile file)
+		{
+			var xml = GetLoadedAssemblyOrNull(file)?.FindAssociatedPackageEntry(".xml");
+			if (xml != null)
+			{
+				try
+				{
+					return new XmlDocumentationProvider(xml.FullName, _ => xml.TryOpenStream());
+				}
+				catch (System.Xml.XmlException)
+				{
+				}
+			}
+			return XmlDocLoader.LoadDocumentation(file);
+		}
+
 		public static ICompilation? GetTypeSystemOrNull(this MetadataFile file)
 		{
 			return GetLoadedAssembly(file).GetTypeSystemOrNull();
@@ -68,6 +89,20 @@ namespace ICSharpCode.ILSpyX
 		public static ICompilation? GetTypeSystemWithDecompilerSettingsOrNull(this MetadataFile file, DecompilerSettings settings)
 		{
 			return GetLoadedAssembly(file).GetTypeSystemOrNull(DecompilerTypeSystem.GetOptions(settings));
+		}
+
+		/// <summary>
+		/// Like <see cref="GetLoadedAssembly"/>, but returns null for a file that was built outside
+		/// the <see cref="LoadedAssembly"/> machinery instead of throwing.
+		/// </summary>
+		public static LoadedAssembly? GetLoadedAssemblyOrNull(this MetadataFile file)
+		{
+			if (file == null)
+				throw new ArgumentNullException(nameof(file));
+			lock (LoadedAssembly.loadedAssemblies)
+			{
+				return LoadedAssembly.loadedAssemblies.TryGetValue(file, out var loadedAssembly) ? loadedAssembly : null;
+			}
 		}
 
 		public static LoadedAssembly GetLoadedAssembly(this MetadataFile file)

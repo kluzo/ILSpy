@@ -20,7 +20,6 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
-using ICSharpCode.Decompiler.CSharp.Resolver;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.IL;
 using ICSharpCode.Decompiler.Semantics;
@@ -147,6 +146,15 @@ namespace ICSharpCode.Decompiler.CSharp
 		}
 
 		/// <summary>
+		/// Retrieves the <see cref="IType"/> associated with this AstType, or null if no type
+		/// is associated with the node.
+		/// </summary>
+		public static IType? GetSymbol(this AstType node)
+		{
+			return node.Annotation<TypeResolveResult>()?.Type;
+		}
+
+		/// <summary>
 		/// Retrieves the <see cref="ResolveResult"/> associated with this <see cref="AstNode"/>,
 		/// or <see cref="ErrorResolveResult.UnknownError"/> if no resolve result is associated with the node.
 		/// </summary>
@@ -237,24 +245,6 @@ namespace ICSharpCode.Decompiler.CSharp
 				node.AddAnnotation(annotation);
 			}
 			return node;
-		}
-	}
-
-	/// <summary>
-	/// Represents a reference to a local variable.
-	/// </summary>
-	public class ILVariableResolveResult : ResolveResult
-	{
-		public readonly ILVariable Variable;
-
-		public ILVariableResolveResult(ILVariable v) : base(v.Type)
-		{
-			this.Variable = v;
-		}
-
-		public ILVariableResolveResult(ILVariable v, IType type) : base(type)
-		{
-			this.Variable = v ?? throw new ArgumentNullException(nameof(v));
 		}
 	}
 

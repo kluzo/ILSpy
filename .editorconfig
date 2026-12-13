@@ -10,7 +10,7 @@ guidelines = 110
 tab_width = 4
 end_of_line = crlf
 
-# .net tooling writes the BOM to resx files on running dotnet build ILSpy.sln regardless,
+# .net tooling writes the BOM to resx files on running dotnet build ILSpy.slnx regardless,
 # so we should direct text editors to NOT change the file
 [*.resx]
 charset = utf-8-bom
@@ -144,11 +144,11 @@ dotnet_naming_symbols.private_fields_symbols.applicable_kinds = field
 
 # Naming rules:
 # all non-private fields are pascal case
-dotnet_naming_rule.fields_rule.severity = warning
+dotnet_naming_rule.fields_rule.severity = suggestion
 dotnet_naming_rule.fields_rule.style = upper_camel_case_style
 dotnet_naming_rule.fields_rule.symbols = fields_symbols
 # all private fields are camel case
-dotnet_naming_rule.private_fields_rule.severity = warning
+dotnet_naming_rule.private_fields_rule.severity = suggestion
 dotnet_naming_rule.private_fields_rule.style = lower_camel_case_style
 dotnet_naming_rule.private_fields_rule.symbols = private_fields_symbols
 
@@ -280,3 +280,11 @@ dotnet_diagnostic.MEF006.severity = silent
 # Files vendored from dotnet/runtime keep their upstream formatting so future syncs diff cleanly.
 [ICSharpCode.Decompiler/Util/Sha1ForNonSecretPurposes.cs]
 generated_code = true
+
+# The decompiler must produce the same text on every host: a framework-dependent app on ICU
+# and a Native AOT app in invariant globalization mode. Culture-sensitive string operations
+# are therefore errors in its sources.
+[ICSharpCode.Decompiler/**.cs]
+dotnet_diagnostic.CA1309.severity = warning
+dotnet_diagnostic.CA1310.severity = warning
+dotnet_diagnostic.CA1311.severity = warning

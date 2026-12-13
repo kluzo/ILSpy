@@ -49,9 +49,9 @@ namespace ICSharpCode.Decompiler.TypeSystem.Implementation
 		string name;
 		IParameter[] parameters;
 		IType returnType;
-		byte returnTypeIsRefReadonly = ThreeState.Unknown;
-		byte thisIsRefReadonly = ThreeState.Unknown;
-		bool isInitOnly;
+		volatile byte returnTypeIsRefReadonly = ThreeState.Unknown;
+		volatile byte thisIsRefReadonly = ThreeState.Unknown;
+		volatile bool isInitOnly;
 
 		internal MetadataMethod(MetadataModule module, MethodDefinitionHandle handle)
 		{
@@ -102,12 +102,13 @@ namespace ICSharpCode.Decompiler.TypeSystem.Implementation
 				// with MethodAttributes.SpecialName or MethodAttributes.RTSpecialName
 				string name = this.Name;
 				int index = name.LastIndexOf('.');
-				if (index > 0)
+				// Test the op_ prefix on a slice first: this branch runs for every static
+				// non-generic method, and only operator names warrant the substring.
+				if (index > 0 && name.AsSpan(index + 1).StartsWith("op_".AsSpan(), StringComparison.Ordinal))
 				{
 					name = name.Substring(index + 1);
 
-					if (name.StartsWith("op_", StringComparison.Ordinal)
-						&& CSharp.Syntax.OperatorDeclaration.GetOperatorType(name) != null)
+					if (CSharp.Syntax.OperatorDeclaration.GetOperatorType(name) != null)
 					{
 						this.symbolKind = SymbolKind.Operator;
 					}
@@ -167,7 +168,7 @@ namespace ICSharpCode.Decompiler.TypeSystem.Implementation
 				if (parameters != null)
 					return parameters;
 				DecodeSignature();
-				return this.parameters;
+				return LazyInit.VolatileRead(ref this.parameters);
 			}
 		}
 
@@ -177,7 +178,7 @@ namespace ICSharpCode.Decompiler.TypeSystem.Implementation
 				if (returnType != null)
 					return returnType;
 				DecodeSignature();
-				return this.returnType;
+				return LazyInit.VolatileRead(ref this.returnType);
 			}
 		}
 
@@ -393,7 +394,8 @@ namespace ICSharpCode.Decompiler.TypeSystem.Implementation
 						callingConvention = CallingConvention.Winapi;
 						break;
 					default:
-						throw new NotSupportedException("unknown calling convention");
+						callingConvention = 0;
+						break;
 				}
 				if (callingConvention != CallingConvention.Winapi)
 				{

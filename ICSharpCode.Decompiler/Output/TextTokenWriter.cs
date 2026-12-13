@@ -22,7 +22,6 @@ using System.Linq;
 
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
-using ICSharpCode.Decompiler.CSharp.Resolver;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.IL;
 using ICSharpCode.Decompiler.Semantics;
@@ -125,7 +124,9 @@ namespace ICSharpCode.Decompiler
 			}
 			if (symbol != null && node.Slot?.Kind == Slots.Type && node.Parent is ObjectCreateExpression)
 			{
-				var ctorSymbol = node.Parent.GetSymbol();
+				var ctorSymbol = node.Parent.Annotation<NewObj>()?.Method
+					?? node.Parent.Annotation<DynamicInvokeConstructorInstruction>()?.Type.GetDefinition()
+					?? node.Parent.GetSymbol();
 				if (ctorSymbol != null)
 					symbol = ctorSymbol;
 			}
@@ -157,14 +158,14 @@ namespace ICSharpCode.Decompiler
 		/// </summary>
 		static bool IsDynamicMemberReference(AstNode node)
 		{
-			if (node.Annotation<ResolveResult>() is CSharp.Resolver.DynamicMemberResolveResult)
+			if (node.Annotation<ResolveResult>() is DynamicMemberResolveResult)
 				return true;
 			// The node itself is a dynamic invocation/indexing (a.Method(b), a[b]): its parentheses/brackets
 			// carry the synthesized member.
-			if (node.Annotation<ResolveResult>() is CSharp.Resolver.DynamicInvocationResolveResult)
+			if (node.Annotation<ResolveResult>() is DynamicInvocationResolveResult)
 				return true;
 			if (node.Slot?.Kind == Slots.TargetExpression && node.Parent is InvocationExpression
-				&& node.Parent.Annotation<ResolveResult>() is CSharp.Resolver.DynamicInvocationResolveResult)
+				&& node.Parent.Annotation<ResolveResult>() is DynamicInvocationResolveResult)
 				return true;
 			// new T(dynamicArg): the object creation (or its type-name slot) is backed by a dynamic newobj,
 			// whose synthesized constructor has no metadata to navigate to.
@@ -365,7 +366,11 @@ namespace ICSharpCode.Decompiler
 								output.WriteReference(t, token, false);
 								return;
 							case IMember m:
-								if (IsDynamicMemberReference(node))
+								if (node is InvocationExpression && node.Annotation<ResolveResult>() is DynamicInvocationResolveResult)
+								{
+									output.Write(token);
+								}
+								else if (IsDynamicMemberReference(node))
 									output.WriteLocalReference(token, m, isHoverOnly: true);
 								else
 									output.WriteReference(m, token, false);
@@ -409,14 +414,17 @@ namespace ICSharpCode.Decompiler
 			{
 				case CommentType.SingleLine:
 					output.Write("//");
+					content = CommentUtilities.EscapeSingleLineCommentContent(content);
 					output.WriteLine(content);
 					break;
 				case CommentType.MultiLine:
+					content = CommentUtilities.EscapeBlockCommentContent(content);
 					output.Write("/*");
 					output.Write(content);
 					output.Write("*/");
 					break;
 				case CommentType.Documentation:
+					content = CommentUtilities.EscapeSingleLineCommentContent(content);
 					// Only a following documentation comment continues the fold: a regular comment in
 					// the same trivia list must not keep the fold open (it never calls MarkFoldEnd).
 					bool isLastLine = nodeStack.Peek().NextSibling is not Comment { CommentType: CommentType.Documentation };
@@ -435,7 +443,7 @@ namespace ICSharpCode.Decompiler
 					output.WriteLine();
 					break;
 				default:
-					output.Write(content);
+					output.Write(CommentUtilities.EscapeBlockCommentContent(content));
 					break;
 			}
 		}

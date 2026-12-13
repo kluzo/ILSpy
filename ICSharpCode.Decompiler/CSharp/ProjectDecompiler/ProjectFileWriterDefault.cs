@@ -103,20 +103,20 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 				w.WriteElementString("LangVersion", project.LanguageVersion.ToString().Replace("CSharp", "").Replace('_', '.'));
 				w.WriteElementString("CheckForOverflowUnderflow", project.CheckForOverflowUnderflow ? "true" : "false");
 
-				w.WriteElementString("AssemblyName", module.Name);
-				if (targetFramework.Identifier != null)
-					w.WriteElementString("TargetFrameworkIdentifier", targetFramework.Identifier);
+				w.WriteElementString("AssemblyName", MSBuildEscaping.EscapeAssemblyName(module.Name));
+				if (TargetServices.IsSafeFrameworkName(targetFramework.Identifier))
+					w.WriteElementString("TargetFrameworkIdentifier", MSBuildEscaping.Escape(targetFramework.Identifier));
 				if (targetFramework.VersionString != null)
-					w.WriteElementString("TargetFrameworkVersion", targetFramework.VersionString);
-				if (targetFramework.Profile != null)
-					w.WriteElementString("TargetFrameworkProfile", targetFramework.Profile);
+					w.WriteElementString("TargetFrameworkVersion", MSBuildEscaping.Escape(targetFramework.VersionString));
+				if (TargetServices.IsSafeFrameworkName(targetFramework.Profile))
+					w.WriteElementString("TargetFrameworkProfile", MSBuildEscaping.Escape(targetFramework.Profile));
 				w.WriteElementString("WarningLevel", "4");
 				w.WriteElementString("AllowUnsafeBlocks", "True");
 
 				if (project.StrongNameKeyFile != null)
 				{
 					w.WriteElementString("SignAssembly", "True");
-					w.WriteElementString("AssemblyOriginatorKeyFile", Path.GetFileName(project.StrongNameKeyFile));
+					w.WriteElementString("AssemblyOriginatorKeyFile", MSBuildEscaping.Escape(Path.GetFileName(project.StrongNameKeyFile)));
 				}
 
 				w.WriteEndElement(); // </PropertyGroup>
@@ -148,16 +148,21 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 				w.WriteEndElement(); // </PropertyGroup> (Release)
 
 				w.WriteStartElement("ItemGroup"); // References
-				foreach (var r in module.AssemblyReferences)
+				bool isWpf = module.AssemblyReferences.Any(r => r.Name == "PresentationFramework");
+				var references = isWpf
+					? ProjectFileWriterExtensions.GetWpfReferenceClosure(module, project)
+					: module.AssemblyReferences;
+				foreach (var r in references)
 				{
 					if (r.Name != "mscorlib")
 					{
 						w.WriteStartElement("Reference");
-						w.WriteAttributeString("Include", r.Name);
+						w.WriteAttributeString("Include", MSBuildEscaping.EscapeAssemblyName(r.Name));
 						var asm = project.AssemblyResolver.Resolve(r);
-						if (asm != null && !project.AssemblyReferenceClassifier.IsGacAssembly(r))
+						if (asm != null && !project.AssemblyReferenceClassifier.IsGacAssembly(r)
+							&& MSBuildEscaping.EscapeHintPath(asm.FileName) is { } hintPath)
 						{
-							w.WriteElementString("HintPath", asm.FileName);
+							w.WriteElementString("HintPath", hintPath);
 						}
 						w.WriteEndElement();
 					}
@@ -170,11 +175,14 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 					foreach (var item in gr.OrderBy(f => f.FileName, StringComparer.OrdinalIgnoreCase))
 					{
 						w.WriteStartElement(gr.Key);
-						w.WriteAttributeString("Include", item.FileName);
+						w.WriteAttributeString("Include", MSBuildEscaping.Escape(item.FileName));
 						if (item.AdditionalProperties != null)
 						{
+							// Item metadata as attributes is MSBuild 15 syntax. This format is what an
+							// export targets when the toolchain predates that, so the metadata goes where
+							// every non-SDK project keeps it: in child elements.
 							foreach (var (key, value) in item.AdditionalProperties)
-								w.WriteAttributeString(key, value);
+								w.WriteElementString(key, MSBuildEscaping.EscapeItemMetadata(value));
 						}
 						w.WriteEndElement();
 					}

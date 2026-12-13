@@ -120,6 +120,7 @@ namespace ICSharpCode.Decompiler.Documentation
 
 		readonly string fileName;
 		readonly Encoding encoding;
+		readonly Func<string, Stream> openFile;
 		volatile IndexEntry[] index; // SORTED array of index entries
 
 		#region Constructor / Redirection support
@@ -140,17 +141,41 @@ namespace ICSharpCode.Decompiler.Documentation
 		/// <exception cref="IOException">Error reading from XML file (or from redirected file)</exception>
 		/// <exception cref="XmlException">Invalid XML file</exception>
 		public XmlDocumentationProvider(string fileName)
+			: this(fileName, OpenFile, allowRedirection: false)
+		{
+		}
+
+		/// <summary>
+		/// Creates a provider backed by a logical XML file source. The callback is invoked whenever
+		/// the provider needs to open the source, including lazy reads and reloads.
+		/// </summary>
+		public XmlDocumentationProvider(string fileName, Func<string, Stream> openFile)
+			: this(fileName, openFile, allowRedirection: false)
+		{
+		}
+
+		internal XmlDocumentationProvider(string fileName, bool allowRedirection)
+			: this(fileName, OpenFile, allowRedirection)
+		{
+		}
+
+		XmlDocumentationProvider(string fileName, Func<string, Stream> openFile, bool allowRedirection)
 		{
 			if (fileName == null)
 				throw new ArgumentNullException(nameof(fileName));
+			this.openFile = openFile ?? throw new ArgumentNullException(nameof(openFile));
 
-			using (FileStream fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+			using (Stream fs = OpenRequiredStream(fileName))
 			{
 				using (XmlTextReader xmlReader = new XmlTextReader(fs))
 				{
 					xmlReader.XmlResolver = null; // no DTD resolving
 					xmlReader.MoveToContent();
-					if (string.IsNullOrEmpty(xmlReader.GetAttribute("redirect")))
+					string redirect = xmlReader.GetAttribute("redirect");
+					string redirectionTarget = string.IsNullOrEmpty(redirect) || !allowRedirection
+						? null
+						: GetRedirectionTarget(fileName, redirect);
+					if (redirectionTarget == null)
 					{
 						this.fileName = fileName;
 						this.encoding = xmlReader.Encoding;
@@ -158,44 +183,132 @@ namespace ICSharpCode.Decompiler.Documentation
 					}
 					else
 					{
-						string redirectionTarget = GetRedirectionTarget(fileName, xmlReader.GetAttribute("redirect"));
-						if (redirectionTarget != null)
+						Debug.WriteLine("XmlDoc " + fileName + " is redirecting to " + redirectionTarget);
+						using (Stream redirectedFs = OpenRequiredStream(redirectionTarget))
 						{
-							Debug.WriteLine("XmlDoc " + fileName + " is redirecting to " + redirectionTarget);
-							using (FileStream redirectedFs = new FileStream(redirectionTarget, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+							using (XmlTextReader redirectedXmlReader = new XmlTextReader(redirectedFs))
 							{
-								using (XmlTextReader redirectedXmlReader = new XmlTextReader(redirectedFs))
-								{
-									redirectedXmlReader.XmlResolver = null; // no DTD resolving
-									redirectedXmlReader.MoveToContent();
-									this.fileName = redirectionTarget;
-									this.encoding = redirectedXmlReader.Encoding;
-									ReadXmlDoc(redirectedXmlReader);
-								}
+								redirectedXmlReader.XmlResolver = null; // no DTD resolving
+								redirectedXmlReader.MoveToContent();
+								this.fileName = redirectionTarget;
+								this.encoding = redirectedXmlReader.Encoding;
+								ReadXmlDoc(redirectedXmlReader);
 							}
-						}
-						else
-						{
-							throw new XmlException("XmlDoc " + fileName + " is redirecting to " + xmlReader.GetAttribute("redirect") + ", but that file was not found.");
 						}
 					}
 				}
 			}
+
+		}
+
+		Stream OpenRequiredStream(string name)
+		{
+			return openFile(name) ?? throw new FileNotFoundException("XML documentation file not found.", name);
+		}
+
+		static Stream OpenFile(string fileName)
+		{
+			if (!File.Exists(fileName))
+				return null;
+			return new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
 		}
 
 		static string GetRedirectionTarget(string xmlFileName, string target)
 		{
 			string programFilesDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-			programFilesDir = AppendDirectorySeparator(programFilesDir);
+			string corSysDir = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory();
+
+			string fullXmlFileName = GetFullPathOrNull(xmlFileName);
+			if (fullXmlFileName == null)
+				return null;
+
+			string programFilesDirWithSeparator = string.IsNullOrEmpty(programFilesDir)
+				? string.Empty
+				: AppendDirectorySeparator(programFilesDir);
+			string corSysDirWithSeparator = string.IsNullOrEmpty(corSysDir)
+				? string.Empty
+				: AppendDirectorySeparator(corSysDir);
+			string xmlFileDir = Path.GetDirectoryName(fullXmlFileName);
+			string fileName;
+			try
+			{
+				// Only relative targets and targets starting with a placeholder are accepted, so the
+				// unsubstituted target must not be rooted. A rooted target (UNC path, mapped drive,
+				// drive-relative path) must be rejected before Path.GetFullPath: on Windows, a '~' in
+				// the path makes GetFullPath call GetLongPathNameW, which touches the file system and
+				// so contacts a named server.
+				if (Path.IsPathRooted(target))
+					return null;
+				fileName = target.Replace("%PROGRAMFILESDIR%", programFilesDirWithSeparator)
+					.Replace("%CORSYSDIR%", corSysDirWithSeparator);
+				fileName = Path.GetFullPath(Path.Combine(xmlFileDir, fileName));
+			}
+			catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException)
+			{
+				return null;
+			}
+
+			if (!IsInDirectory(fileName, xmlFileDir) && !IsInFrameworkDirectory(fileName))
+				return null;
+
+			return XmlDocLoader.LookupLocalizedXmlDoc(fileName);
+		}
+
+		/// <summary>
+		/// Gets whether the file lies in one of the directories that hold framework assemblies and
+		/// their documentation: the runtime directory, the .NET Framework directories and the
+		/// reference assemblies directory.
+		/// </summary>
+		internal static bool IsInFrameworkDirectory(string fileName)
+		{
+			string fullFileName = GetFullPathOrNull(fileName);
+			if (fullFileName == null)
+				return false;
+
+			string programFilesDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+			string referenceAssembliesDir = string.IsNullOrEmpty(programFilesDir)
+				? null
+				: Path.Combine(programFilesDir, "Reference Assemblies");
 
 			string corSysDir = System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory();
-			corSysDir = AppendDirectorySeparator(corSysDir);
+			string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+			string frameworkDir = string.IsNullOrEmpty(windowsDir)
+				? null
+				: Path.Combine(windowsDir, "Microsoft.NET", "Framework");
+			string framework64Dir = string.IsNullOrEmpty(windowsDir)
+				? null
+				: Path.Combine(windowsDir, "Microsoft.NET", "Framework64");
 
-			var fileName = target.Replace("%PROGRAMFILESDIR%", programFilesDir)
-				.Replace("%CORSYSDIR%", corSysDir);
-			if (!Path.IsPathRooted(fileName))
-				fileName = Path.Combine(Path.GetDirectoryName(xmlFileName), fileName);
-			return XmlDocLoader.LookupLocalizedXmlDoc(fileName);
+			return IsInDirectory(fullFileName, corSysDir)
+				|| IsInDirectory(fullFileName, referenceAssembliesDir)
+				|| IsInDirectory(fullFileName, frameworkDir)
+				|| IsInDirectory(fullFileName, framework64Dir);
+		}
+
+		static string GetFullPathOrNull(string path)
+		{
+			try
+			{
+				return Path.GetFullPath(path);
+			}
+			catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException)
+			{
+				return null;
+			}
+		}
+
+		static bool IsInDirectory(string fullFileName, string directory)
+		{
+			if (string.IsNullOrEmpty(directory))
+				return false;
+
+			string fullDirectory = GetFullPathOrNull(directory);
+			if (fullDirectory == null)
+				return false;
+			fullDirectory = AppendDirectorySeparator(fullDirectory);
+
+			return fullFileName.Length > fullDirectory.Length
+				&& Platform.FileNameComparer.Equals(fullFileName.Substring(0, fullDirectory.Length), fullDirectory);
 		}
 
 		static string AppendDirectorySeparator(string dir)
@@ -213,7 +326,7 @@ namespace ICSharpCode.Decompiler.Documentation
 		{
 			//lastWriteDate = File.GetLastWriteTimeUtc(fileName);
 			// Open up a second file stream for the line<->position mapping
-			using (FileStream fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+			using (Stream fs = OpenRequiredStream(fileName))
 			{
 				LinePositionMapper linePosMapper = new LinePositionMapper(fs, encoding);
 				List<IndexEntry> indexList = new List<IndexEntry>();
@@ -236,7 +349,7 @@ namespace ICSharpCode.Decompiler.Documentation
 
 		sealed class LinePositionMapper
 		{
-			readonly FileStream fs;
+			readonly Stream fs;
 			readonly Decoder decoder;
 			int currentLine = 1;
 			char prevChar = '\0';
@@ -245,7 +358,7 @@ namespace ICSharpCode.Decompiler.Documentation
 			readonly byte[] input = new byte[1];
 			readonly char[] output = new char[2];
 
-			public LinePositionMapper(FileStream fs, Encoding encoding)
+			public LinePositionMapper(Stream fs, Encoding encoding)
 			{
 				this.decoder = encoding.GetDecoder();
 				this.fs = fs;
@@ -402,8 +515,10 @@ namespace ICSharpCode.Decompiler.Documentation
 			try
 			{
 				// Reload the index
-				using (FileStream fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+				using (Stream fs = openFile(fileName))
 				{
+					if (fs == null)
+						throw new FileNotFoundException("XML documentation file not found.", fileName);
 					using (XmlTextReader xmlReader = new XmlTextReader(fs))
 					{
 						xmlReader.XmlResolver = null; // no DTD resolving
@@ -430,8 +545,10 @@ namespace ICSharpCode.Decompiler.Documentation
 		#region Load / Read XML
 		string LoadDocumentation(string key, int positionInFile)
 		{
-			using (FileStream fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+			using (Stream fs = openFile(fileName))
 			{
+				if (fs == null)
+					throw new FileNotFoundException("XML documentation file not found.", fileName);
 				fs.Position = positionInFile;
 				var context = new XmlParserContext(null, null, null, XmlSpace.None) { Encoding = encoding };
 				using (XmlTextReader r = new XmlTextReader(fs, XmlNodeType.Element, context))

@@ -29,7 +29,6 @@ using Humanizer.Inflections;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Transforms;
-using ICSharpCode.Decompiler.CSharp.TypeSystem;
 using ICSharpCode.Decompiler.TypeSystem;
 using ICSharpCode.Decompiler.TypeSystem.Implementation;
 using ICSharpCode.Decompiler.Util;
@@ -127,6 +126,14 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 						AddExistingName(reservedVariableNames, name);
 					}
 					this.currentLowerCaseTypeOrMemberNames = currentLowerCaseTypeOrMemberNames.ToImmutableHashSet();
+
+					if (context.Settings.FieldKeyword
+						&& function.Method?.AccessorOwner is IProperty { Parameters.Count: 0 })
+					{
+						// "field" is a keyword in C# 14 property accessors; a local of that name
+						// would shadow the backing field.
+						AddExistingName(reservedVariableNames, "field");
+					}
 
 					// handle implicit parameters of set or event accessors
 					if (function.Method != null && IsSetOrEventAccessor(function.Method) && function.Parameters.Count > 0)
@@ -234,6 +241,14 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 							if (variables.TryGetValue(i, out var v))
 								variableMapping[v] = name;
 						}
+						else if (!IsValidName(name))
+						{
+							// Compiler-generated parameter names (e.g. "<p0>" on an anonymous method
+							// declared without a parameter list) are not valid C# identifiers. Skipping
+							// the reservation and the mapping leaves the parameter to AssignName, which
+							// generates a fresh name from the type for any name that fails IsValidName.
+							continue;
+						}
 						string nameWithoutNumber = SplitName(name, out int newIndex);
 						if (!parentScope.IsReservedVariableName(nameWithoutNumber, out _))
 						{
@@ -296,8 +311,19 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 				return parentScope?.IsReservedVariableName(name, out index) ?? false;
 			}
 
-			public void ReserveVariableName(string name, int index = 1)
+			public void ReserveVariableName(string name, int index = 1, ILFunction targetFunction = null)
 			{
+				if (targetFunction != null && targetFunction != function)
+				{
+					var scope = parentScope;
+					while (scope != null && scope.function != targetFunction)
+						scope = scope.parentScope;
+					if (scope != null)
+					{
+						scope.ReserveVariableName(name, index);
+						return;
+					}
+				}
 				reservedVariableNames[name] = index;
 			}
 
@@ -357,7 +383,7 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 					newName = nameWithoutNumber + newIndex.ToString();
 				}
 				// update the last used index
-				ReserveVariableName(nameWithoutNumber, newIndex);
+				ReserveVariableName(nameWithoutNumber, newIndex, v.Function);
 				variableMapping[v] = newName;
 				return newName;
 			}
@@ -490,13 +516,21 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 
 		private static void AssignNameToLocalFunction(ILFunction function, VariableScope parentContext)
 		{
-			if (!LocalFunctionDecompiler.ParseLocalFunctionName(function.Name, out _, out var newName) || !IsValidName(newName))
-				newName = null;
 			string nameWithoutNumber;
 			int number;
-			if (!string.IsNullOrEmpty(newName))
+			string newName;
+			if (LocalFunctionDecompiler.ParseLocalFunctionName(function.Name, out _, out newName) && IsValidName(newName))
 			{
 				nameWithoutNumber = SplitName(newName, out number);
+			}
+			else if (IsValidName(function.Name))
+			{
+				// An obfuscated assembly carries an arbitrary name instead of
+				// "<caller>g__name|x_y". Take it verbatim: it has no synthetic suffix to
+				// split off, so its trailing digits belong to the name itself
+				// ("smethod_1", not "smethod_" numbered 1).
+				nameWithoutNumber = function.Name;
+				number = 1;
 			}
 			else
 			{
@@ -653,7 +687,7 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 
 		static bool IsLowerCase(string name)
 		{
-			return name.Length > 0 && char.ToLower(name[0]) == name[0];
+			return name.Length > 0 && char.ToLowerInvariant(name[0]) == name[0];
 		}
 
 		/// <remarks>
@@ -676,7 +710,12 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 
 		internal static bool IsValidName(string varName)
 		{
-			if (string.IsNullOrWhiteSpace(varName))
+			return varName != null && IsValidName(varName.AsSpan());
+		}
+
+		static bool IsValidName(ReadOnlySpan<char> varName)
+		{
+			if (varName.IsEmpty || varName.IsWhiteSpace())
 				return false;
 			if (!(char.IsLetter(varName[0]) || varName[0] == '_'))
 				return false;
@@ -711,12 +750,12 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 					if (m.Name.StartsWith("get_", StringComparison.OrdinalIgnoreCase) && m.Parameters.Count == 0)
 					{
 						// use name from properties, but not from indexers
-						return CleanUpVariableName(m.Name.Substring(4));
+						return CleanUpVariableName(m.Name.AsSpan(4));
 					}
 					else if (m.Name.StartsWith("Get", StringComparison.OrdinalIgnoreCase) && m.Name.Length >= 4 && char.IsUpper(m.Name[3]))
 					{
 						// use name from Get-methods
-						return CleanUpVariableName(m.Name.Substring(3));
+						return CleanUpVariableName(m.Name.AsSpan(3));
 					}
 					break;
 				case DynamicInvokeMemberInstruction dynInvokeMember:
@@ -724,7 +763,7 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 						&& dynInvokeMember.Name.Length >= 4 && char.IsUpper(dynInvokeMember.Name[3]))
 					{
 						// use name from Get-methods
-						return CleanUpVariableName(dynInvokeMember.Name.Substring(3));
+						return CleanUpVariableName(dynInvokeMember.Name.AsSpan(3));
 					}
 					break;
 			}
@@ -753,11 +792,11 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 						// argument might be value of a setter
 						if (m.Name.StartsWith("set_", StringComparison.OrdinalIgnoreCase))
 						{
-							return CleanUpVariableName(m.Name.Substring(4));
+							return CleanUpVariableName(m.Name.AsSpan(4));
 						}
 						else if (m.Name.StartsWith("Set", StringComparison.OrdinalIgnoreCase) && m.Name.Length >= 4 && char.IsUpper(m.Name[3]))
 						{
-							return CleanUpVariableName(m.Name.Substring(3));
+							return CleanUpVariableName(m.Name.AsSpan(3));
 						}
 					}
 					var p = call.GetParameter(i);
@@ -823,9 +862,10 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 					_ => type.Name
 				};
 				// remove the 'I' for interfaces
-				if (name.Length >= 3 && name[0] == 'I' && char.IsUpper(name[1]) && char.IsLower(name[2]))
-					name = name.Substring(1);
-				name = CleanUpVariableName(name) ?? "obj";
+				ReadOnlySpan<char> nameSpan = name.AsSpan();
+				if (nameSpan.Length >= 3 && nameSpan[0] == 'I' && char.IsUpper(nameSpan[1]) && char.IsLower(nameSpan[2]))
+					nameSpan = nameSpan.Slice(1);
+				name = CleanUpVariableName(nameSpan) ?? "obj";
 			}
 			return name;
 		}
@@ -853,8 +893,18 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 				pos--;
 			if (pos < name.Length)
 			{
-				if (int.TryParse(name.Substring(pos), out number))
+				// The loop above guarantees name[pos..] is all ASCII digits;
+				// accumulate the value inline, giving up on int overflow.
+				long value = 0;
+				for (int i = pos; i < name.Length; i++)
 				{
+					value = value * 10 + (name[i] - '0');
+					if (value > int.MaxValue)
+						break;
+				}
+				if (value <= int.MaxValue)
+				{
+					number = (int)value;
 					return name.Substring(0, pos);
 				}
 			}
@@ -864,16 +914,21 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 
 		static string CleanUpVariableName(string name)
 		{
+			return CleanUpVariableName(name.AsSpan());
+		}
+
+		static string CleanUpVariableName(ReadOnlySpan<char> name)
+		{
 			// remove the backtick (generics)
 			int pos = name.IndexOf('`');
 			if (pos >= 0)
-				name = name.Substring(0, pos);
+				name = name.Slice(0, pos);
 
 			// remove field prefix:
-			if (name.Length > 2 && name.StartsWith("m_", StringComparison.Ordinal))
-				name = name.Substring(2);
+			if (name.Length > 2 && name.StartsWith("m_".AsSpan(), StringComparison.Ordinal))
+				name = name.Slice(2);
 			else if (name.Length > 1 && name[0] == '_' && (char.IsLetter(name[1]) || name[1] == '_'))
-				name = name.Substring(1);
+				name = name.Slice(1);
 
 			if (TextWriterTokenWriter.ContainsNonPrintableIdentifierChar(name))
 			{
@@ -888,7 +943,12 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 				// separates the parts of its generated names with '$'.
 				return null;
 			}
-			string lowerCaseName = char.ToLower(name[0]) + name.Substring(1);
+			// lowercase the first char, materializing the result in a single allocation
+			// (netstandard2.0 has no string(ReadOnlySpan<char>) constructor)
+			char[] chars = new char[name.Length];
+			chars[0] = char.ToLowerInvariant(name[0]);
+			name.Slice(1).CopyTo(chars.AsSpan(1));
+			string lowerCaseName = new string(chars);
 			if (CSharp.OutputVisitor.CSharpOutputVisitor.IsKeyword(lowerCaseName))
 				return null;
 			return lowerCaseName;

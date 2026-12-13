@@ -23,7 +23,6 @@ using System.Diagnostics;
 using System.Linq;
 
 using ICSharpCode.Decompiler.CSharp.Syntax;
-using ICSharpCode.Decompiler.CSharp.TypeSystem;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
 using ICSharpCode.Decompiler.TypeSystem.Implementation;
@@ -327,14 +326,7 @@ namespace ICSharpCode.Decompiler.CSharp.Resolver
 		{
 			if (expression.Type.Kind == TypeKind.Dynamic)
 			{
-				if (op == UnaryOperatorType.Await)
-				{
-					return new AwaitResolveResult(SpecialType.Dynamic, new DynamicInvocationResolveResult(new DynamicMemberResolveResult(expression, "GetAwaiter"), DynamicInvocationType.Invocation, EmptyList<ResolveResult>.Instance), SpecialType.Dynamic, null, null, null);
-				}
-				else
-				{
-					return UnaryOperatorResolveResult(SpecialType.Dynamic, op, expression);
-				}
+				return UnaryOperatorResolveResult(SpecialType.Dynamic, op, expression);
 			}
 
 			// C# spec (draft-v11): §12.4.4 Unary operator overload resolution
@@ -353,51 +345,10 @@ namespace ICSharpCode.Decompiler.CSharp.Resolver
 						return UnaryOperatorResolveResult(new PointerType(expression.Type), op, expression);
 					case UnaryOperatorType.Await:
 					{
-						ResolveResult getAwaiterMethodGroup = ResolveMemberAccess(expression, "GetAwaiter", EmptyList<IType>.Instance, NameLookupMode.InvocationTarget);
-						ResolveResult getAwaiterInvocation = ResolveInvocation(getAwaiterMethodGroup, Empty<ResolveResult>.Array, argumentNames: null, allowOptionalParameters: false);
-
-						var lookup = CreateMemberLookup();
-						IMethod getResultMethod;
-						IType awaitResultType;
-						var getResultMethodGroup = lookup.Lookup(getAwaiterInvocation, "GetResult", EmptyList<IType>.Instance, true) as MethodGroupResolveResult;
-						if (getResultMethodGroup != null)
-						{
-							var getResultOR = getResultMethodGroup.PerformOverloadResolution(compilation, Empty<ResolveResult>.Array, allowExtensionMethods: false, conversions: conversions);
-							getResultMethod = getResultOR.FoundApplicableCandidate ? getResultOR.GetBestCandidateWithSubstitutedTypeArguments() as IMethod : null;
-							awaitResultType = getResultMethod != null ? getResultMethod.ReturnType : SpecialType.UnknownType;
-						}
-						else
-						{
-							getResultMethod = null;
-							awaitResultType = SpecialType.UnknownType;
-						}
-
-						var isCompletedRR = lookup.Lookup(getAwaiterInvocation, "IsCompleted", EmptyList<IType>.Instance, false);
-						var isCompletedProperty = (isCompletedRR is MemberResolveResult ? ((MemberResolveResult)isCompletedRR).Member as IProperty : null);
-						if (isCompletedProperty != null && (!isCompletedProperty.ReturnType.IsKnownType(KnownTypeCode.Boolean) || !isCompletedProperty.CanGet))
-							isCompletedProperty = null;
-						/*
-						var interfaceOnCompleted = compilation.FindType(KnownTypeCode.INotifyCompletion).GetMethods().FirstOrDefault(x => x.Name == "OnCompleted");
-						var interfaceUnsafeOnCompleted = compilation.FindType(KnownTypeCode.ICriticalNotifyCompletion).GetMethods().FirstOrDefault(x => x.Name == "UnsafeOnCompleted");
-
-						IMethod onCompletedMethod = null;
-						var candidates = getAwaiterInvocation.Type.GetMethods().Where(x => x.ImplementedInterfaceMembers.Select(y => y.MemberDefinition).Contains(interfaceUnsafeOnCompleted)).ToList();
-						if (candidates.Count == 0) {
-							candidates = getAwaiterInvocation.Type.GetMethods().Where(x => x.ImplementedInterfaceMembers.Select(y => y.MemberDefinition).Contains(interfaceOnCompleted)).ToList();
-							if (candidates.Count == 1)
-								onCompletedMethod = candidates[0];
-						}
-						else if (candidates.Count == 1) {
-							onCompletedMethod = candidates[0];
-						}
-
-						return new AwaitResolveResult(awaitResultType, getAwaiterInvocation, getAwaiterInvocation.Type, isCompletedProperty, onCompletedMethod, getResultMethod);
-						*/
 						// Not adjusted to TS changes for interface impls
 						// But I believe this is dead code for ILSpy anyways...
 						throw new NotImplementedException();
 					}
-
 					default:
 						return ErrorResolveResult.UnknownError;
 				}
@@ -1120,18 +1071,18 @@ namespace ICSharpCode.Decompiler.CSharp.Resolver
 				else if (lhsCode == TypeCode.UInt64 || rhsCode == TypeCode.UInt64)
 				{
 					targetType = TypeCode.UInt64;
-					bindingError = IsSigned(lhsCode, lhs) || IsSigned(rhsCode, rhs);
+					bindingError = IsSigned(lhsCode, lhsUType, lhs) || IsSigned(rhsCode, rhsUType, rhs);
 				}
 				else if (lhsUType.Kind == TypeKind.NUInt || rhsUType.Kind == TypeKind.NUInt)
 				{
-					bindingError = IsSigned(lhsCode, lhs) || IsSigned(rhsCode, rhs);
+					bindingError = IsSigned(lhsCode, lhsUType, lhs) || IsSigned(rhsCode, rhsUType, rhs);
 					lhs = CastTo(SpecialType.NUInt, isNullable, lhs, allowNullableConstants);
 					rhs = CastTo(SpecialType.NUInt, isNullable, rhs, allowNullableConstants);
 					return !bindingError;
 				}
 				else if (lhsCode == TypeCode.UInt32 || rhsCode == TypeCode.UInt32)
 				{
-					targetType = (IsSigned(lhsCode, lhs) || IsSigned(rhsCode, rhs)) ? TypeCode.Int64 : TypeCode.UInt32;
+					targetType = (IsSigned(lhsCode, lhsUType, lhs) || IsSigned(rhsCode, rhsUType, rhs)) ? TypeCode.Int64 : TypeCode.UInt32;
 				}
 				else if (lhsCode == TypeCode.Int64 || rhsCode == TypeCode.Int64)
 				{
@@ -1153,7 +1104,7 @@ namespace ICSharpCode.Decompiler.CSharp.Resolver
 			return !bindingError;
 		}
 
-		bool IsSigned(TypeCode code, ResolveResult rr)
+		static bool IsSigned(TypeCode code, IType utype, ResolveResult rr)
 		{
 			// Determine whether the rr with code==ReflectionHelper.GetTypeCode(NullableType.GetUnderlyingType(rr.Type))
 			// is a signed primitive type.
@@ -1163,6 +1114,13 @@ namespace ICSharpCode.Decompiler.CSharp.Resolver
 				case TypeCode.Int16:
 					return true;
 				case TypeCode.Int32:
+					if (utype.Kind == TypeKind.NInt)
+					{
+						// Even though there are constants of type `nint`, they do not participate in
+						// implicit constant expression conversions.
+						// So treat as an unknown value, which might be negative.
+						return true;
+					}
 					// for int, consider implicit constant expression conversion
 					if (rr.IsCompileTimeConstant && rr.ConstantValue != null && (int)rr.ConstantValue >= 0)
 						return false;
@@ -1640,8 +1598,15 @@ namespace ICSharpCode.Decompiler.CSharp.Resolver
 				ResolveResult r;
 				if (lookupMode == NameLookupMode.Expression || lookupMode == NameLookupMode.InvocationTarget)
 				{
-					var targetResolveResult = (t == this.CurrentTypeDefinition ? ResolveThisReference() : new TypeResolveResult(t));
-					r = lookup.Lookup(targetResolveResult, identifier, typeArguments, lookupMode == NameLookupMode.InvocationTarget);
+					// A ThisResolveResult names the 'this' parameter of an ILFunction, which the
+					// resolver does not know; the lookup on the current type does not need one,
+					// as it accepts protected members of the current type on its own. The type
+					// is self-parameterized so that its members come out specialized, matching
+					// the members that references from inside the type resolve to.
+					IType targetType = t == this.CurrentTypeDefinition && t.TypeParameterCount != 0
+						? new ParameterizedType(t, t.TypeParameters)
+						: t;
+					r = lookup.Lookup(new TypeResolveResult(targetType), identifier, typeArguments, lookupMode == NameLookupMode.InvocationTarget);
 				}
 				else
 				{
@@ -2429,7 +2394,7 @@ namespace ICSharpCode.Decompiler.CSharp.Resolver
 				return "parameter";
 			if (variableName.Length > 1 && variableName[0] == '_')
 				variableName = variableName.Substring(1);
-			return char.ToLower(variableName[0]) + variableName.Substring(1);
+			return char.ToLowerInvariant(variableName[0]) + variableName.Substring(1);
 		}
 
 		OverloadResolution CreateOverloadResolution(ResolveResult[] arguments, string[] argumentNames = null, IType[] typeArguments = null)
@@ -2618,48 +2583,6 @@ namespace ICSharpCode.Decompiler.CSharp.Resolver
 					break;
 			}
 			return new SizeOfResolveResult(int32, type, size);
-		}
-		#endregion
-
-		#region Resolve This/Base Reference
-		/// <summary>
-		/// Resolves 'this'.
-		/// </summary>
-		public ResolveResult ResolveThisReference()
-		{
-			ITypeDefinition t = CurrentTypeDefinition;
-			if (t != null)
-			{
-				if (t.TypeParameterCount != 0)
-				{
-					// Self-parameterize the type
-					return new ThisResolveResult(new ParameterizedType(t, t.TypeParameters));
-				}
-				else
-				{
-					return new ThisResolveResult(t);
-				}
-			}
-			return ErrorResult;
-		}
-
-		/// <summary>
-		/// Resolves 'base'.
-		/// </summary>
-		public ResolveResult ResolveBaseReference()
-		{
-			ITypeDefinition t = CurrentTypeDefinition;
-			if (t != null)
-			{
-				foreach (IType baseType in t.DirectBaseTypes)
-				{
-					if (baseType.Kind != TypeKind.Unknown && baseType.Kind != TypeKind.Interface)
-					{
-						return new ThisResolveResult(baseType, causesNonVirtualInvocation: true);
-					}
-				}
-			}
-			return ErrorResult;
 		}
 		#endregion
 
@@ -2960,6 +2883,9 @@ namespace ICSharpCode.Decompiler.CSharp.Resolver
 	IReadOnlyList<IType> typeArguments, ResolveResult target, ResolveResult[] arguments, string[] argumentNames)
 		{
 			if (target is LambdaResolveResult)
+				return false;
+			var normalLookup = ResolveMemberAccess(target, method.Name, typeArguments, NameLookupMode.Expression);
+			if (normalLookup is MemberResolveResult { Member.SymbolKind: not SymbolKind.Method })
 				return false;
 			var rr = ResolveMemberAccess(target, method.Name, typeArguments, NameLookupMode.InvocationTarget) as MethodGroupResolveResult;
 			if (rr == null)

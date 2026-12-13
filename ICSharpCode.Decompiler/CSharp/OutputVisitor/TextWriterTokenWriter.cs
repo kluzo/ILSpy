@@ -140,6 +140,7 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			{
 				case CommentType.SingleLine:
 					textWriter.Write("//");
+					content = CommentUtilities.EscapeSingleLineCommentContent(content);
 					textWriter.WriteLine(content);
 					Length += 2 + content.Length + textWriter.NewLine.Length;
 					column = 1;
@@ -148,6 +149,7 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 					isAtStartOfLine = true;
 					break;
 				case CommentType.MultiLine:
+					content = CommentUtilities.EscapeBlockCommentContent(content);
 					textWriter.Write("/*");
 					textWriter.Write(content);
 					textWriter.Write("*/");
@@ -159,6 +161,7 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 					break;
 				case CommentType.Documentation:
 					textWriter.Write("///");
+					content = CommentUtilities.EscapeSingleLineCommentContent(content);
 					textWriter.WriteLine(content);
 					Length += 3 + content.Length + textWriter.NewLine.Length;
 					column = 1;
@@ -167,6 +170,7 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 					isAtStartOfLine = true;
 					break;
 				case CommentType.MultiLineDocumentation:
+					content = CommentUtilities.EscapeBlockCommentContent(content);
 					textWriter.Write("/**");
 					textWriter.Write(content);
 					textWriter.Write("*/");
@@ -514,14 +518,17 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 		{
 			if (string.IsNullOrEmpty(identifier))
 				return identifier;
-			StringBuilder sb = new StringBuilder();
+			if (!NeedsEscaping(identifier))
+				return identifier;
+			StringBuilder sb = new StringBuilder(identifier.Length);
 			for (int i = 0; i < identifier.Length; i++)
 			{
 				if (IsPrintableIdentifierChar(identifier, i))
 				{
 					if (char.IsSurrogatePair(identifier, i))
 					{
-						sb.Append(identifier.Substring(i, 2));
+						sb.Append(identifier[i]);
+						sb.Append(identifier[i + 1]);
 						i++;
 					}
 					else
@@ -545,11 +552,25 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			return sb.ToString();
 		}
 
+		static bool NeedsEscaping(string identifier)
+		{
+			for (int i = 0; i < identifier.Length; i++)
+			{
+				if (!IsPrintableIdentifierChar(identifier, i))
+					return true;
+				if (char.IsSurrogatePair(identifier, i))
+					i++;
+			}
+			return false;
+		}
+
 		public static bool ContainsNonPrintableIdentifierChar(string identifier)
 		{
-			if (string.IsNullOrEmpty(identifier))
-				return false;
+			return !string.IsNullOrEmpty(identifier) && ContainsNonPrintableIdentifierChar(identifier.AsSpan());
+		}
 
+		public static bool ContainsNonPrintableIdentifierChar(ReadOnlySpan<char> identifier)
+		{
 			for (int i = 0; i < identifier.Length; i++)
 			{
 				if (char.IsWhiteSpace(identifier[i]))
@@ -563,6 +584,11 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 
 		static bool IsPrintableIdentifierChar(string identifier, int index)
 		{
+			return IsPrintableIdentifierChar(identifier.AsSpan(), index);
+		}
+
+		static bool IsPrintableIdentifierChar(ReadOnlySpan<char> identifier, int index)
+		{
 			switch (identifier[index])
 			{
 				case '\\':
@@ -573,7 +599,18 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 				case '^':
 					return true;
 			}
-			switch (char.GetUnicodeCategory(identifier, index))
+			UnicodeCategory category;
+			if (index + 1 < identifier.Length && char.IsSurrogatePair(identifier[index], identifier[index + 1]))
+			{
+				// netstandard2.0 has no code-point-based GetUnicodeCategory, so the rare
+				// astral-plane case pays for a two-char string to categorize the pair.
+				category = char.GetUnicodeCategory(new string(new[] { identifier[index], identifier[index + 1] }), 0);
+			}
+			else
+			{
+				category = char.GetUnicodeCategory(identifier[index]);
+			}
+			switch (category)
 			{
 				case UnicodeCategory.NonSpacingMark:
 				case UnicodeCategory.SpacingCombiningMark:

@@ -1,3 +1,5 @@
+#!/usr/bin/env pwsh
+
 <#
 .SYNOPSIS
 Strip UTF-8 BOM from selected text files under the current subtree, respecting
@@ -29,7 +31,7 @@ $Dotfiles = @(
 $AllowedExts = @(
 	'.bat','.config','.cs','.csproj','.css','.filelist','.fs','.html','.il',
 	'.ipynb','.js','.json','.less','.manifest','.md','.projitems','.props',
-	'.ps1','.psd1','.shproj','.sln','.slnf','.svg','.template',
+	'.ps1','.psd1','.shproj','.sln','.slnf','.slnx','.svg','.template',
 	'.tt', '.txt','.vb','.vsct','.vsixlangpack','.wxl','.xaml','.xml','.xshd','.yml'
 )
 

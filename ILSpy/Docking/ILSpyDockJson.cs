@@ -29,7 +29,7 @@ using System.Windows.Input;
 
 using Dock.Model.Controls;
 using Dock.Model.Core;
-using Dock.Serializer.SystemTextJson;
+using Dock.Model.Mvvm.Controls;
 
 using ICSharpCode.ILSpy.ViewModels;
 
@@ -53,6 +53,48 @@ namespace ICSharpCode.ILSpy.Docking
 	{
 		public static JsonSerializerOptions Options { get; } = BuildOptions();
 
+		/// <summary>
+		/// Pre-pays the one-time cost of the first layout (de)serialization on whatever thread
+		/// calls it, so the UI-thread <see cref="ILSpyDockFactory.LoadLayout"/> at startup finds
+		/// everything warm. Measured on the first load of a typical layout: about 2,300 methods
+		/// JIT-compiled for roughly 180 ms, plus 25-50 ms of reflection metadata for the
+		/// Dock.Model.Mvvm types, against under 1 ms for the actual work. Round-tripping a layout
+		/// built from those same model types exercises the same converters and property accessors
+		/// a saved layout needs; it contains no ILSpy pane, so nothing here touches MEF. Returns
+		/// whether the round trip produced a root dock. Best-effort: a failure is only a lost
+		/// optimization, so it is swallowed.
+		/// </summary>
+		public static bool WarmUp()
+		{
+			try
+			{
+				using var _ = AppEnv.AppLog.Phase("ILSpyDockJson: warm-up");
+				var root = new RootDock {
+					VisibleDockables = new ObservableCollection<IDockable> {
+						new ProportionalDock {
+							VisibleDockables = new ObservableCollection<IDockable> {
+								new ToolDock { VisibleDockables = new ObservableCollection<IDockable>() },
+								new ProportionalDockSplitter(),
+								new DocumentDock(),
+							},
+						},
+					},
+					HiddenDockables = new ObservableCollection<IDockable>(),
+					LeftPinnedDockables = new ObservableCollection<IDockable>(),
+					RightPinnedDockables = new ObservableCollection<IDockable>(),
+					TopPinnedDockables = new ObservableCollection<IDockable>(),
+					BottomPinnedDockables = new ObservableCollection<IDockable>(),
+				};
+				var json = JsonSerializer.Serialize<IRootDock>(root, Options);
+				return JsonSerializer.Deserialize<IRootDock>(json, Options) is not null;
+			}
+			catch (Exception ex)
+			{
+				System.Diagnostics.Debug.WriteLine($"[ILSpyDockJson] WarmUp failed: {ex}");
+				return false;
+			}
+		}
+
 		static readonly Type[] PolymorphicBaseTypes = new[] {
 			typeof(IDockable),
 			typeof(IDock),
@@ -72,24 +114,36 @@ namespace ICSharpCode.ILSpy.Docking
 			resolver.Modifiers.Add(RemoveIgnoredMembers);
 			resolver.Modifiers.Add(KeepWritablePropertiesOnly);
 			resolver.Modifiers.Add(StripCycleProneProperties);
+			resolver.Modifiers.Add(UseObservableCollectionsForLists);
 			return new JsonSerializerOptions {
 				WriteIndented = true,
 				DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
 				NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
 				TypeInfoResolver = resolver,
-				// Dock's converter handles IList<T> → ObservableCollection<T> at deserialise
-				// time, matching Newtonsoft's ListContractResolver substitution.
-				Converters = { new JsonConverterFactoryList(typeof(ObservableCollection<>)) },
 				MaxDepth = 256,
 				// ReferenceHandler.Preserve is intentionally NOT set. Newtonsoft tolerates
 				// $id/$ref/$type in any order; STJ requires $type first when polymorphism
-				// is in play, and Dock's JsonConverterList<T>.Write makes per-element
-				// JsonSerializer.Serialize calls which reset Preserve's $id counter — so
-				// multiple unrelated objects would share $id="1". Both incompatibilities
-				// vanish once back-reference properties (Owner / Window / Layout) are
-				// stripped, leaving a DAG that doesn't need $id/$ref. StripCycleProneProperties
-				// below does the stripping.
+				// is in play. That incompatibility vanishes once back-reference properties
+				// (Owner / Window / Layout) are stripped, leaving a DAG that doesn't need
+				// $id/$ref. StripCycleProneProperties below does the stripping.
 			};
+		}
+
+		static void UseObservableCollectionsForLists(JsonTypeInfo typeInfo)
+		{
+			// IList<T> members on the dock model (VisibleDockables, Windows, ...) must
+			// deserialise into ObservableCollection<T> so the UI observes later changes,
+			// matching Newtonsoft's ListContractResolver substitution. Dock.Serializer's
+			// own STJ serializer does this with an internal type-info modifier that swaps
+			// the CreateObject factory; this is the same technique, since a converter would
+			// bypass STJ's built-in enumerable path (and polymorphism handling) for elements.
+			if (typeInfo.Kind != JsonTypeInfoKind.Enumerable)
+				return;
+			var type = typeInfo.Type;
+			if (!type.IsGenericType || type.GetGenericTypeDefinition() != typeof(IList<>))
+				return;
+			var listType = typeof(ObservableCollection<>).MakeGenericType(type.GetGenericArguments()[0]);
+			typeInfo.CreateObject = () => Activator.CreateInstance(listType)!;
 		}
 
 		static void AddPolymorphism(JsonTypeInfo typeInfo)
@@ -124,6 +178,7 @@ namespace ICSharpCode.ILSpy.Docking
 
 		static IReadOnlyList<Type> ScanCandidateTypes()
 		{
+			using var _ = AppEnv.AppLog.Phase("ILSpyDockJson: candidate type scan");
 			// Filter at the assembly level so we don't call GetTypes() on assemblies that
 			// couldn't possibly contain Dock-model types — System.*, Avalonia.*, Microsoft.*,
 			// AvaloniaEdit, ICSharpCode.Decompiler, etc. all qualify as "won't define an

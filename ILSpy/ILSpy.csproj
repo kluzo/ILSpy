@@ -1,11 +1,11 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
     <!-- RIDs we publish the app for. Declared here (not solution-wide) so the lock
          file stays in sync for these targets without forcing per-RID restore onto
          the ILSpyCmd tool (PackAsTool + GeneratePackageOnBuild) or the test projects. -->
-    <RuntimeIdentifiers>win-x64;win-arm64;linux-x64;osx-arm64</RuntimeIdentifiers>
+    <RuntimeIdentifiers>win-x64;win-arm64;linux-x64;linux-arm64;osx-arm64</RuntimeIdentifiers>
     <!-- Framework-dependent publishes target net10.0; roll forward to a newer major runtime when
          the exact one isn't installed so the app still starts on machines that only have a later
          .NET. -->
@@ -97,7 +97,6 @@
     <PackageReference Include="Dock.Avalonia.Themes.Simple" />
     <PackageReference Include="Dock.Controls.Recycling" />
     <PackageReference Include="Dock.Model.Mvvm" />
-    <PackageReference Include="Dock.Serializer.SystemTextJson" />
     <PackageReference Include="ProDataGrid" />
 
     <!-- MVVM, DI, MEF -->
@@ -129,18 +128,6 @@
     <ProjectReference Include="..\ICSharpCode.ILSpyX\ICSharpCode.ILSpyX.csproj" />
     <ProjectReference Include="..\ICSharpCode.Decompiler\ICSharpCode.Decompiler.csproj" />
     <ProjectReference Include="..\ICSharpCode.BamlDecompiler\ICSharpCode.BamlDecompiler.csproj" />
-  </ItemGroup>
-
-  <!-- DEBUG-only Pdb2Xml command requires Microsoft.DiaSymReader, which uses native COM
-       interop and is Windows-only AT RUNTIME. The packages are referenced on every build host
-       (Debug only) so that restore produces an identical packages.lock.json regardless of OS;
-       a Windows-host-gated reference makes the lock diverge between Windows and Linux restores.
-       The consuming command file is still gated by DEBUG and WINDOWS, so on non-Windows the
-       packages are restored but unused. -->
-  <ItemGroup Condition="'$(Configuration)' == 'Debug'">
-    <PackageReference Include="Microsoft.DiaSymReader.Converter.Xml" />
-    <PackageReference Include="Microsoft.DiaSymReader" />
-    <PackageReference Include="Microsoft.DiaSymReader.Native" />
   </ItemGroup>
 
   <!-- The Debug Steps pane is a DEBUG-only diagnostic. The code-behind and viewmodel

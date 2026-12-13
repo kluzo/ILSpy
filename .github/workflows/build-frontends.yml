@@ -22,15 +22,15 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@v7.0.1
       with:
         fetch-depth: 0
         persist-credentials: false
         
-    - uses: actions/setup-dotnet@v6
+    - uses: actions/setup-dotnet@v6.1.0
       with:
         dotnet-version: '11.0.x'
-        dotnet-quality: 'preview'
+        dotnet-quality: 'ga'
         cache: true
         cache-dependency-path: '**/packages.lock.json'
 
@@ -38,10 +38,10 @@ jobs:
       run: dotnet restore ILSpy.XPlat.slnf -p:RestoreEnablePackagePruning=false
 
     - name: Build Debug
-      run: dotnet msbuild ILSpy.XPlat.slnf -p:Configuration=Debug -bl:Debug.binlog
+      run: dotnet msbuild -mt ILSpy.XPlat.slnf -p:Configuration=Debug -bl:Debug.binlog
 
     - name: Build Release
-      run: dotnet msbuild ILSpy.XPlat.slnf -p:Configuration=Release -bl:Release.binlog
+      run: dotnet msbuild -mt ILSpy.XPlat.slnf -p:Configuration=Release -bl:Release.binlog
 
     - name: list files
       if: always()
@@ -53,7 +53,7 @@ jobs:
 
     - name: Upload binlog
       if: always()
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@v7.0.2
       with:
         name: binlog
         path: '**/*.binlog'

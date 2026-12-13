@@ -41,12 +41,15 @@ namespace ICSharpCode.Decompiler.Documentation
 			string xmlDocFile = FindXmlDocumentation("mscorlib.dll", TargetRuntime.Net_4_0)
 				?? FindXmlDocumentation("mscorlib.dll", TargetRuntime.Net_2_0);
 			if (xmlDocFile != null)
-				return new XmlDocumentationProvider(xmlDocFile);
+				return new XmlDocumentationProvider(xmlDocFile, allowRedirection: true);
 			// On modern .NET there is no .NET Framework reference-assembly documentation;
-			// fall back to the ref pack parallel to the runtime hosting us (corlib lives in
+			// fall back to the ref pack parallel to the shared framework (the runtime lives in
 			// dotnet/shared/Microsoft.NETCore.App/<version>/, the docs in the matching
-			// dotnet/packs/Microsoft.NETCore.App.Ref/<version>/ref/<tfm>/ directory).
-			return TryLoadModernRefPackDocumentation(typeof(object).Assembly.Location);
+			// dotnet/packs/Microsoft.NETCore.App.Ref/<version>/ref/<tfm>/ directory). Single-file
+			// and Native AOT hosts run from their application directory, so for those the shared
+			// framework is the installed one of the same major version as the host's runtime.
+			return TryLoadModernRefPackDocumentation(
+				UniversalAssemblyResolver.GetSharedFrameworkDirectory() ?? UniversalAssemblyResolver.GetRuntimeDirectory());
 		}
 
 		public static XmlDocumentationProvider MscorlibDocumentation {
@@ -68,7 +71,11 @@ namespace ICSharpCode.Decompiler.Documentation
 					}
 					if (xmlDocFile != null)
 					{
-						xmlDoc = new XmlDocumentationProvider(xmlDocFile);
+						// Only the framework's own documentation may redirect; a file next to any
+						// other assembly must not name further files to probe and read. The file
+						// next to the assembly counts too when the assembly is a framework one: the
+						// .NET Framework 4.0 to 4.6.1 reference-assembly folders hold redirect stubs.
+						xmlDoc = new XmlDocumentationProvider(xmlDocFile, XmlDocumentationProvider.IsInFrameworkDirectory(xmlDocFile));
 					}
 					else
 					{
@@ -80,7 +87,9 @@ namespace ICSharpCode.Decompiler.Documentation
 						// type-forwarded entities (System.String docs live in System.Runtime.xml
 						// but the metadata token comes from System.Private.CoreLib.dll) resolve
 						// transparently.
-						xmlDoc = TryLoadModernRefPackDocumentation(module.FileName);
+						xmlDoc = string.IsNullOrEmpty(module.FileName)
+							? null
+							: TryLoadModernRefPackDocumentation(Path.GetDirectoryName(module.FileName));
 					}
 					cache.Add(module, xmlDoc); // cache null misses too — avoids re-scanning disk
 				}
@@ -88,9 +97,9 @@ namespace ICSharpCode.Decompiler.Documentation
 			}
 		}
 
-		static XmlDocumentationProvider TryLoadModernRefPackDocumentation(string assemblyFileName)
+		static XmlDocumentationProvider TryLoadModernRefPackDocumentation(string runtimeDirectory)
 		{
-			var refPackTfmDir = ResolveModernRefPackTfmDirectory(assemblyFileName);
+			var refPackTfmDir = ResolveModernRefPackTfmDirectory(runtimeDirectory);
 			if (refPackTfmDir == null)
 				return null;
 			List<XmlDocumentationProvider> providers = null;
@@ -120,13 +129,13 @@ namespace ICSharpCode.Decompiler.Documentation
 		/// <c>shared/Microsoft.NETCore.App/&lt;version&gt;/</c> or when the parallel ref pack
 		/// isn't installed.
 		/// </summary>
-		internal static string ResolveModernRefPackTfmDirectory(string assemblyFileName)
+		internal static string ResolveModernRefPackTfmDirectory(string runtimeDirectory)
 		{
-			if (string.IsNullOrEmpty(assemblyFileName))
+			if (string.IsNullOrEmpty(runtimeDirectory))
 				return null;
-			var versionDir = Path.GetDirectoryName(assemblyFileName);
-			if (versionDir == null)
+			if (!Directory.Exists(runtimeDirectory))
 				return null;
+			var versionDir = runtimeDirectory;
 			var sharedFramework = Path.GetDirectoryName(versionDir);
 			if (sharedFramework == null || !string.Equals(Path.GetFileName(sharedFramework), "Microsoft.NETCore.App", StringComparison.OrdinalIgnoreCase))
 				return null;

@@ -16,11 +16,15 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
+using System;
+using System.Composition;
 using System.Linq;
 using System.Threading.Tasks;
+using System.Windows.Input;
 
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Data;
 using Avalonia.Headless.NUnit;
 using Avalonia.VisualTree;
 
@@ -117,7 +121,7 @@ public class MainToolBarLayoutTests
 	[AvaloniaTest]
 	public void Every_ExportToolbarCommand_Resolves_An_Icon()
 	{
-		// `MainToolBar.BuildButton` falls back to a text label when `ResolveIcon` can't find
+		// `MainToolBar.BuildButton` falls back to a text label when `Images.ResolveByPath` can't find
 		// the `Images/<Name>` asset — that's a UX regression (and a silent one, since the
 		// button still works). Pin every MEF-exported toolbar command to a real IImage so the
 		// next "we forgot to import the SVG" lands as a test failure, not a user report.
@@ -208,5 +212,31 @@ public class MainToolBarLayoutTests
 			Button b when (ToolTip.GetTip(b) as string) == Resources.ManageAssemblyLists => "ManageAssemblyListsButton",
 			_ => $"Unknown({c.GetType().Name}, Name={c.Name}, Tag={c.Tag})",
 		};
+	}
+
+	// IProvideParameterBinding lets a command take its parameter from the tree its button is in,
+	// the owning Window being the documented case.
+	[AvaloniaTest]
+	public void A_Toolbar_Command_Bound_To_Its_Window_Gets_That_Window_As_Parameter()
+	{
+		var entry = new ExportFactory<ICommand, ToolbarCommandMetadata>(
+			() => Tuple.Create<ICommand, Action>(new WindowBoundCommand(), () => { }),
+			new ToolbarCommandMetadata { ToolTip = "Needs Window" });
+
+		var button = MainToolBar.BuildButton(entry);
+		button.Should().NotBeNull();
+		var window = new Window { Content = button };
+		window.Show();
+
+		button!.CommandParameter.Should().BeSameAs(window);
+	}
+
+	sealed class WindowBoundCommand : SimpleCommand, IProvideParameterBinding
+	{
+		public BindingBase ParameterBinding => new Binding {
+			RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor) { AncestorType = typeof(Window) },
+		};
+
+		public override void Execute(object? parameter) { }
 	}
 }

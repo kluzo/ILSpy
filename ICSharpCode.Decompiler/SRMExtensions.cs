@@ -17,6 +17,7 @@
 // DEALINGS IN THE SOFTWARE.
 
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
 using System.IO.MemoryMappedFiles;
@@ -35,6 +36,52 @@ namespace ICSharpCode.Decompiler
 {
 	public static partial class SRMExtensions
 	{
+		internal const GenericParameterAttributes AllowByRefLike = (GenericParameterAttributes)0x0020;
+		internal const MethodImplAttributes MethodImplAsync = (MethodImplAttributes)0x2000;
+
+		static bool IsMalformedMetadataException(Exception ex)
+		{
+			return ex is BadImageFormatException
+				or ArgumentOutOfRangeException
+				or IndexOutOfRangeException;
+		}
+
+		internal static ImmutableArray<TypeDefinitionHandle> GetNestedTypes(this TypeDefinition type,
+			MetadataReader metadata, TypeDefinitionHandle declaringType)
+		{
+			return FilterNestedTypes(type.GetNestedTypes(), metadata, declaringType);
+		}
+
+		internal static ImmutableArray<TypeDefinitionHandle> FilterNestedTypes(IEnumerable<TypeDefinitionHandle> candidates,
+			MetadataReader metadata, TypeDefinitionHandle declaringType)
+		{
+			var enclosingTypes = new HashSet<TypeDefinitionHandle>();
+			var enclosingType = declaringType;
+			int remaining = metadata.GetTableRowCount(TableIndex.TypeDef);
+			while (!enclosingType.IsNil && remaining-- > 0)
+			{
+				if (!enclosingTypes.Add(enclosingType))
+					return ImmutableArray<TypeDefinitionHandle>.Empty;
+				enclosingType = metadata.GetTypeDefinition(enclosingType).GetDeclaringType();
+			}
+			if (!enclosingType.IsNil)
+				return ImmutableArray<TypeDefinitionHandle>.Empty;
+
+			var result = ImmutableArray.CreateBuilder<TypeDefinitionHandle>();
+			var addedTypes = new HashSet<TypeDefinitionHandle>();
+			foreach (var nestedType in candidates)
+			{
+				if (nestedType == declaringType
+					|| enclosingTypes.Contains(nestedType)
+					|| metadata.GetTypeDefinition(nestedType).GetDeclaringType() != declaringType
+					|| !addedTypes.Add(nestedType))
+					continue;
+				result.Add(nestedType);
+			}
+			return result.ToImmutable();
+		}
+
+
 		public static bool HasFlag(this TypeDefinition typeDefinition, TypeAttributes attribute)
 			=> (typeDefinition.Attributes & attribute) == attribute;
 		public static bool HasFlag(this MethodDefinition methodDefinition, MethodAttributes attribute)
@@ -58,25 +105,35 @@ namespace ICSharpCode.Decompiler
 
 		public static bool IsValueType(this TypeDefinitionHandle handle, MetadataReader reader)
 		{
-			return reader.GetTypeDefinition(handle).IsValueType(reader);
-		}
-
-		public static bool IsValueType(this TypeDefinition typeDefinition, MetadataReader reader)
-		{
-			EntityHandle baseType = typeDefinition.GetBaseTypeOrNil();
-			if (baseType.IsNil)
+			try
+			{
+				var typeDefinition = reader.GetTypeDefinition(handle);
+				EntityHandle baseType = typeDefinition.GetBaseTypeOrNil();
+				if (baseType.IsNil)
+					return false;
+				if (baseType.IsKnownType(reader, KnownTypeCode.Enum))
+					return true;
+				if (!baseType.IsKnownType(reader, KnownTypeCode.ValueType))
+					return false;
+				var thisType = handle.GetFullTypeName(reader);
+				return !thisType.IsKnownType(KnownTypeCode.Enum);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
 				return false;
-			if (baseType.IsKnownType(reader, KnownTypeCode.Enum))
-				return true;
-			if (!baseType.IsKnownType(reader, KnownTypeCode.ValueType))
-				return false;
-			var thisType = typeDefinition.GetFullTypeName(reader);
-			return !thisType.IsKnownType(KnownTypeCode.Enum);
+			}
 		}
 
 		public static bool IsEnum(this TypeDefinitionHandle handle, MetadataReader reader)
 		{
-			return reader.GetTypeDefinition(handle).IsEnum(reader);
+			try
+			{
+				return reader.GetTypeDefinition(handle).IsEnum(reader);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				return false;
+			}
 		}
 
 		public static bool IsEnum(this TypeDefinition typeDefinition, MetadataReader reader)
@@ -97,28 +154,50 @@ namespace ICSharpCode.Decompiler
 			out PrimitiveTypeCode underlyingType)
 		{
 			underlyingType = 0;
-			EntityHandle baseType = typeDefinition.GetBaseTypeOrNil();
-			if (baseType.IsNil)
-				return false;
-			if (!baseType.IsKnownType(reader, KnownTypeCode.Enum))
-				return false;
-			foreach (var handle in typeDefinition.GetFields())
+			try
 			{
-				var field = reader.GetFieldDefinition(handle);
-				if ((field.Attributes & FieldAttributes.Static) != 0)
-					continue;
-				var blob = reader.GetBlobReader(field.Signature);
-				if (blob.ReadSignatureHeader().Kind != SignatureKind.Field)
+				EntityHandle baseType = typeDefinition.GetBaseTypeOrNil();
+				if (baseType.IsNil)
 					return false;
-				underlyingType = (PrimitiveTypeCode)blob.ReadByte();
-				return true;
+				if (!baseType.IsKnownType(reader, KnownTypeCode.Enum))
+					return false;
+				foreach (var handle in typeDefinition.GetFields())
+				{
+					var field = reader.GetFieldDefinition(handle);
+					if ((field.Attributes & FieldAttributes.Static) != 0)
+						continue;
+					var blob = reader.GetBlobReader(field.Signature);
+					if (blob.ReadSignatureHeader().Kind != SignatureKind.Field)
+						return false;
+					underlyingType = (PrimitiveTypeCode)blob.ReadByte();
+					return underlyingType.IsEnumUnderlyingType();
+				}
+				return false;
 			}
-			return false;
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				underlyingType = 0;
+				return false;
+			}
+		}
+
+		static bool IsEnumUnderlyingType(this PrimitiveTypeCode typeCode)
+		{
+			return typeCode.ToKnownTypeCode() is (>= KnownTypeCode.Boolean and <= KnownTypeCode.Double)
+				or KnownTypeCode.IntPtr
+				or KnownTypeCode.UIntPtr;
 		}
 
 		public static bool IsDelegate(this TypeDefinitionHandle handle, MetadataReader reader)
 		{
-			return reader.GetTypeDefinition(handle).IsDelegate(reader);
+			try
+			{
+				return reader.GetTypeDefinition(handle).IsDelegate(reader);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				return false;
+			}
 		}
 
 		public static bool IsDelegate(this TypeDefinition typeDefinition, MetadataReader reader)
@@ -161,22 +240,48 @@ namespace ICSharpCode.Decompiler
 			return accessors.Raiser;
 		}
 
+		public static ImmutableArray<MethodImplementationHandle> GetMethodImplementations(
+			this MethodDefinitionHandle handle, MetadataReader reader)
+		{
+			var resultBuilder = ImmutableArray.CreateBuilder<MethodImplementationHandle>();
+			var typeDefinition = reader.GetTypeDefinition(reader.GetMethodDefinition(handle)
+				.GetDeclaringType());
+
+			foreach (var methodImplementationHandle in typeDefinition.GetMethodImplementations())
+			{
+				var methodImplementation = reader.GetMethodImplementation(methodImplementationHandle);
+				if (methodImplementation.MethodBody == handle)
+				{
+					resultBuilder.Add(methodImplementationHandle);
+				}
+			}
+
+			return resultBuilder.ToImmutable();
+		}
+
 		public static EntityHandle GetGenericType(this in TypeSpecification ts, MetadataReader metadata)
 		{
-			if (ts.Signature.IsNil)
+			try
+			{
+				if (ts.Signature.IsNil)
+					return default;
+				// Do a quick scan using BlobReader
+				var signature = metadata.GetBlobReader(ts.Signature);
+				// When dealing with FSM implementations, we can safely assume that if it's a type spec,
+				// it must be a generic type instance.
+				if (signature.ReadByte() != (byte)SignatureTypeCode.GenericTypeInstance)
+					return default;
+				// Skip over the rawTypeKind: value type or class
+				var rawTypeKind = signature.ReadCompressedInteger();
+				if (rawTypeKind < 17 || rawTypeKind > 18)
+					return default;
+				// Only read the generic type, ignore the type arguments
+				return signature.ReadTypeHandle();
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
 				return default;
-			// Do a quick scan using BlobReader
-			var signature = metadata.GetBlobReader(ts.Signature);
-			// When dealing with FSM implementations, we can safely assume that if it's a type spec,
-			// it must be a generic type instance.
-			if (signature.ReadByte() != (byte)SignatureTypeCode.GenericTypeInstance)
-				return default;
-			// Skip over the rawTypeKind: value type or class
-			var rawTypeKind = signature.ReadCompressedInteger();
-			if (rawTypeKind < 17 || rawTypeKind > 18)
-				return default;
-			// Only read the generic type, ignore the type arguments
-			return signature.ReadTypeHandle();
+			}
 		}
 
 		public static EntityHandle GetDeclaringType(this EntityHandle entity, MetadataReader metadata)
@@ -203,10 +308,12 @@ namespace ICSharpCode.Decompiler
 					return mr.Parent;
 				case HandleKind.EventDefinition:
 					var ed = metadata.GetEventDefinition((EventDefinitionHandle)entity);
-					return metadata.GetMethodDefinition(ed.GetAccessors().GetAny()).GetDeclaringType();
+					var eventAccessor = ed.GetAccessors().GetAny();
+					return eventAccessor.IsNil ? default : metadata.GetMethodDefinition(eventAccessor).GetDeclaringType();
 				case HandleKind.PropertyDefinition:
 					var pd = metadata.GetPropertyDefinition((PropertyDefinitionHandle)entity);
-					return metadata.GetMethodDefinition(pd.GetAccessors().GetAny()).GetDeclaringType();
+					var propertyAccessor = pd.GetAccessors().GetAny();
+					return propertyAccessor.IsNil ? default : metadata.GetMethodDefinition(propertyAccessor).GetDeclaringType();
 				case HandleKind.MethodSpecification:
 					var ms = metadata.GetMethodSpecification((MethodSpecificationHandle)entity);
 					return ms.Method.GetDeclaringType(metadata);
@@ -292,25 +399,32 @@ namespace ICSharpCode.Decompiler
 				// ignore bad metadata when trying to resolve ResolutionScope et al.
 				return false;
 			}
-			if (knownType.TypeParameterCount == 0)
+			try
 			{
-				if (!reader.StringComparer.Equals(nameHandle, knownType.Name))
-					return false;
+				if (knownType.TypeParameterCount == 0)
+				{
+					if (!reader.StringComparer.Equals(nameHandle, knownType.Name))
+						return false;
+				}
+				else
+				{
+					string name = reader.GetString(nameHandle);
+					name = ReflectionHelper.SplitTypeParameterCountFromReflectionName(name, out int typeParameterCount);
+					if (typeParameterCount != knownType.TypeParameterCount || name != knownType.Name)
+						return false;
+				}
+				if (namespaceHandle.IsNil)
+				{
+					return knownType.Namespace.Length == 0;
+				}
+				else
+				{
+					return reader.StringComparer.Equals(namespaceHandle, knownType.Namespace);
+				}
 			}
-			else
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
 			{
-				string name = reader.GetString(nameHandle);
-				name = ReflectionHelper.SplitTypeParameterCountFromReflectionName(name, out int typeParameterCount);
-				if (typeParameterCount != knownType.TypeParameterCount || name != knownType.Name)
-					return false;
-			}
-			if (namespaceHandle.IsNil)
-			{
-				return knownType.Namespace.Length == 0;
-			}
-			else
-			{
-				return reader.StringComparer.Equals(namespaceHandle, knownType.Namespace);
+				return false;
 			}
 		}
 
@@ -395,44 +509,77 @@ namespace ICSharpCode.Decompiler
 		{
 			if (handle.IsNil)
 				throw new ArgumentNullException(nameof(handle));
-			var tr = reader.GetTypeReference(handle);
-			string name;
-			try
+			var chain = handle.GetResolutionScopeChain(reader);
+			var names = new List<(string Name, int TypeParameterCount)>(chain.Count);
+			foreach (var current in chain)
 			{
-				name = reader.GetString(tr.Name);
-			}
-			catch (BadImageFormatException)
-			{
-				name = $"TR{reader.GetToken(handle):x8}";
-			}
-			name = ReflectionHelper.SplitTypeParameterCountFromReflectionName(
-				name, out var typeParameterCount);
-			TypeReferenceHandle declaringTypeHandle;
-			try
-			{
-				declaringTypeHandle = tr.GetDeclaringType();
-			}
-			catch (BadImageFormatException)
-			{
-				declaringTypeHandle = default;
-			}
-			if (declaringTypeHandle.IsNil)
-			{
-				string ns;
+				var tr = reader.GetTypeReference(current);
+				string name;
 				try
 				{
-					ns = tr.Namespace.IsNil ? "" : reader.GetString(tr.Namespace);
+					name = reader.GetString(tr.Name);
 				}
-				catch (BadImageFormatException)
+				catch (Exception ex) when (IsMalformedMetadataException(ex))
 				{
-					ns = "";
+					name = $"TR{reader.GetToken(current):x8}";
 				}
-				return new FullTypeName(new TopLevelTypeName(ns, name, typeParameterCount));
+				name = ReflectionHelper.SplitTypeParameterCountFromReflectionName(name, out var typeParameterCount);
+				names.Add((name, typeParameterCount));
 			}
-			else
+			var outer = reader.GetTypeReference(chain[^1]);
+			string ns;
+			try
 			{
-				return declaringTypeHandle.GetFullTypeName(reader).NestedType(name, typeParameterCount);
+				ns = outer.Namespace.IsNil ? "" : reader.GetString(outer.Namespace);
 			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				ns = "";
+			}
+			var result = new FullTypeName(new TopLevelTypeName(ns, names[^1].Name, names[^1].TypeParameterCount));
+			for (int i = names.Count - 2; i >= 0; i--)
+				result = result.NestedType(names[i].Name, names[i].TypeParameterCount);
+			return result;
+		}
+
+		internal static IReadOnlyList<TypeReferenceHandle> GetResolutionScopeChain(this TypeReferenceHandle handle, MetadataReader reader)
+		{
+			if (handle.IsNil)
+				throw new ArgumentNullException(nameof(handle));
+			var chain = new List<TypeReferenceHandle>();
+			int remaining = reader.GetTableRowCount(TableIndex.TypeRef);
+			while (remaining-- > 0)
+			{
+				chain.Add(handle);
+				EntityHandle resolutionScope;
+				try
+				{
+					resolutionScope = reader.GetTypeReference(handle).ResolutionScope;
+				}
+				catch (Exception ex) when (IsMalformedMetadataException(ex))
+				{
+					return chain;
+				}
+				if (resolutionScope.Kind != HandleKind.TypeReference)
+					return chain;
+				handle = (TypeReferenceHandle)resolutionScope;
+			}
+			throw new BadImageFormatException("Type reference resolution scope chain contains a cycle.");
+		}
+
+		internal static IReadOnlyList<ExportedType> GetImplementationChain(this ExportedType type, MetadataReader metadata)
+		{
+			var chain = new List<ExportedType>();
+			var current = type;
+			int remaining = metadata.GetTableRowCount(TableIndex.ExportedType);
+			while (remaining-- > 0)
+			{
+				chain.Add(current);
+				if (current.Implementation.Kind != HandleKind.ExportedType)
+					return chain;
+				current = metadata.GetExportedType((ExportedTypeHandle)current.Implementation);
+			}
+			throw new BadImageFormatException("Exported type implementation chain contains a cycle.");
 		}
 
 		public static FullTypeName GetFullTypeName(this TypeDefinitionHandle handle, MetadataReader reader)
@@ -444,34 +591,45 @@ namespace ICSharpCode.Decompiler
 
 		public static FullTypeName GetFullTypeName(this TypeDefinition td, MetadataReader reader)
 		{
-			TypeDefinitionHandle declaringTypeHandle;
-			string name = ReflectionHelper.SplitTypeParameterCountFromReflectionName(
-				reader.GetString(td.Name), out var typeParameterCount);
-			if ((declaringTypeHandle = td.GetDeclaringType()).IsNil)
+			var names = new List<(string Name, int TypeParameterCount)>();
+			var current = td;
+			int remaining = reader.GetTableRowCount(TableIndex.TypeDef);
+			TypeDefinitionHandle declaringTypeHandle = default;
+			while (remaining-- > 0)
 			{
-				string @namespace = td.Namespace.IsNil ? "" : reader.GetString(td.Namespace);
-				return new FullTypeName(new TopLevelTypeName(@namespace, name, typeParameterCount));
+				string name = ReflectionHelper.SplitTypeParameterCountFromReflectionName(
+					reader.GetString(current.Name), out var typeParameterCount);
+				names.Add((name, typeParameterCount));
+				declaringTypeHandle = current.GetDeclaringType();
+				if (declaringTypeHandle.IsNil)
+					break;
+				current = reader.GetTypeDefinition(declaringTypeHandle);
 			}
-			else
-			{
-				return declaringTypeHandle.GetFullTypeName(reader).NestedType(name, typeParameterCount);
-			}
+			if (!declaringTypeHandle.IsNil)
+				throw new BadImageFormatException("Type definition nesting chain contains a cycle.");
+			string @namespace = current.Namespace.IsNil ? "" : reader.GetString(current.Namespace);
+			var result = new FullTypeName(new TopLevelTypeName(@namespace, names[^1].Name, names[^1].TypeParameterCount));
+			for (int i = names.Count - 2; i >= 0; i--)
+				result = result.NestedType(names[i].Name, names[i].TypeParameterCount);
+			return result;
 		}
 
 		public static FullTypeName GetFullTypeName(this ExportedType type, MetadataReader metadata)
 		{
-			string name = ReflectionHelper.SplitTypeParameterCountFromReflectionName(
-				metadata.GetString(type.Name), out int typeParameterCount);
-			if (type.Implementation.Kind == HandleKind.ExportedType)
+			var chain = type.GetImplementationChain(metadata);
+			var names = new List<(string Name, int TypeParameterCount)>(chain.Count);
+			foreach (var current in chain)
 			{
-				var outerType = metadata.GetExportedType((ExportedTypeHandle)type.Implementation);
-				return outerType.GetFullTypeName(metadata).NestedType(name, typeParameterCount);
+				string name = ReflectionHelper.SplitTypeParameterCountFromReflectionName(
+					metadata.GetString(current.Name), out var typeParameterCount);
+				names.Add((name, typeParameterCount));
 			}
-			else
-			{
-				string ns = type.Namespace.IsNil ? "" : metadata.GetString(type.Namespace);
-				return new TopLevelTypeName(ns, name, typeParameterCount);
-			}
+			var outerType = chain[^1];
+			string ns = outerType.Namespace.IsNil ? "" : metadata.GetString(outerType.Namespace);
+			var result = new FullTypeName(new TopLevelTypeName(ns, names[^1].Name, names[^1].TypeParameterCount));
+			for (int i = names.Count - 2; i >= 0; i--)
+				result = result.NestedType(names[i].Name, names[i].TypeParameterCount);
+			return result;
 		}
 
 		/// <summary>
@@ -521,22 +679,50 @@ namespace ICSharpCode.Decompiler
 
 		public static bool HasGeneratedName(this MethodDefinitionHandle handle, MetadataReader metadata)
 		{
-			return metadata.GetMethodDefinition(handle).Name.IsGeneratedName(metadata);
+			try
+			{
+				return metadata.GetMethodDefinition(handle).Name.IsGeneratedName(metadata);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				return false;
+			}
 		}
 
 		public static bool HasGeneratedName(this TypeDefinitionHandle handle, MetadataReader metadata)
 		{
-			return metadata.GetTypeDefinition(handle).Name.IsGeneratedName(metadata);
+			try
+			{
+				return metadata.GetTypeDefinition(handle).Name.IsGeneratedName(metadata);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				return false;
+			}
 		}
 
 		public static bool HasGeneratedName(this TypeDefinition type, MetadataReader metadata)
 		{
-			return type.Name.IsGeneratedName(metadata);
+			try
+			{
+				return type.Name.IsGeneratedName(metadata);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				return false;
+			}
 		}
 
 		public static bool HasGeneratedName(this FieldDefinitionHandle handle, MetadataReader metadata)
 		{
-			return metadata.GetFieldDefinition(handle).Name.IsGeneratedName(metadata);
+			try
+			{
+				return metadata.GetFieldDefinition(handle).Name.IsGeneratedName(metadata);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				return false;
+			}
 		}
 
 		#endregion
@@ -545,7 +731,14 @@ namespace ICSharpCode.Decompiler
 
 		public static bool IsCompilerGenerated(this MethodDefinitionHandle handle, MetadataReader metadata)
 		{
-			return metadata.GetMethodDefinition(handle).IsCompilerGenerated(metadata);
+			try
+			{
+				return metadata.GetMethodDefinition(handle).IsCompilerGenerated(metadata);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				return false;
+			}
 		}
 
 		public static bool IsCompilerGeneratedOrIsInCompilerGeneratedClass(this MethodDefinitionHandle handle,
@@ -579,7 +772,14 @@ namespace ICSharpCode.Decompiler
 
 		public static bool IsCompilerGenerated(this FieldDefinitionHandle handle, MetadataReader metadata)
 		{
-			return metadata.GetFieldDefinition(handle).IsCompilerGenerated(metadata);
+			try
+			{
+				return metadata.GetFieldDefinition(handle).IsCompilerGenerated(metadata);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				return false;
+			}
 		}
 
 		public static bool IsCompilerGenerated(this FieldDefinition field, MetadataReader metadata)
@@ -589,7 +789,14 @@ namespace ICSharpCode.Decompiler
 
 		public static bool IsCompilerGenerated(this TypeDefinitionHandle handle, MetadataReader metadata)
 		{
-			return metadata.GetTypeDefinition(handle).IsCompilerGenerated(metadata);
+			try
+			{
+				return metadata.GetTypeDefinition(handle).IsCompilerGenerated(metadata);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				return false;
+			}
 		}
 
 		public static bool IsCompilerGenerated(this TypeDefinition type, MetadataReader metadata)
@@ -774,7 +981,7 @@ namespace ICSharpCode.Decompiler
 			{
 				return definition.BaseType;
 			}
-			catch (BadImageFormatException)
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
 			{
 				return default;
 			}

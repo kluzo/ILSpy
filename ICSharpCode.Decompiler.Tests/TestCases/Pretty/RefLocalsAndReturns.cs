@@ -166,6 +166,20 @@ namespace ICSharpCode.Decompiler.Tests.TestCases.Pretty
 
 		private static int DefaultInt = 0;
 
+		public void Issue4312(bool flagA, bool flagB, out string value)
+		{
+			string text;
+			if (flagA)
+			{
+				text = "A";
+			}
+			else
+			{
+				text = (flagB ? "B" : "C");
+			}
+			value = text;
+		}
+
 		public static Issue3827Node RefLocalUsedAfterForLoop(Issue3827Node[] buckets, int hash, Issue3827Node newNode)
 		{
 			// The ref local is used after the loop, so its declaration is hoisted in front of the loop.
@@ -341,6 +355,13 @@ namespace ICSharpCode.Decompiler.Tests.TestCases.Pretty
 				reference = ref GetRef<NormalStruct>();
 			}
 			RefReassignment(ref reference.GetHashCode() == 4 ? ref reference : ref s);
+		}
+
+		public static void ConditionalRefAssignment(bool c, ref int a, ref int b)
+		{
+			(c ? ref a : ref b) = 3;
+			(c ? ref a : ref b) += 10;
+			(c ? ref b : ref a)++;
 		}
 
 		public static void Main(string[] args)

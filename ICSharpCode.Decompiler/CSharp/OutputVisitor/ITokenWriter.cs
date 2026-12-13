@@ -18,6 +18,7 @@
 
 using System;
 using System.IO;
+using System.Text;
 
 using ICSharpCode.Decompiler.CSharp.Syntax;
 
@@ -86,6 +87,73 @@ namespace ICSharpCode.Decompiler.CSharp.OutputVisitor
 			if (!(writer is ILocatable))
 				throw new InvalidOperationException("writer does not provide locations!");
 			return new InsertMissingTokensDecorator(writer, (ILocatable)writer);
+		}
+	}
+
+	internal static class CommentUtilities
+	{
+		static readonly char[] singleLineCharactersToEscape = { '\r', '\n', '\u0085', '\u2028', '\u2029', '\u001b' };
+
+		public static string EscapeSingleLineCommentContent(string content)
+		{
+			int firstCharacterToEscape = content.IndexOfAny(singleLineCharactersToEscape);
+			if (firstCharacterToEscape < 0)
+				return content;
+
+			var escapedContent = new StringBuilder(content.Length);
+			for (int i = 0; i < content.Length; i++)
+			{
+				switch (content[i])
+				{
+					case '\r':
+						escapedContent.Append("\\r");
+						break;
+					case '\n':
+						escapedContent.Append("\\n");
+						break;
+					case '\u0085':
+						escapedContent.Append("\\u0085");
+						break;
+					case '\u2028':
+						escapedContent.Append("\\u2028");
+						break;
+					case '\u2029':
+						escapedContent.Append("\\u2029");
+						break;
+					case '\u001b':
+						escapedContent.Append("\\u001b");
+						break;
+					default:
+						escapedContent.Append(content[i]);
+						break;
+				}
+			}
+			return escapedContent.ToString();
+		}
+
+		public static string EscapeBlockCommentContent(string content)
+		{
+			if (content.IndexOf('\u001b') < 0 && content.IndexOf("*/", StringComparison.Ordinal) < 0)
+				return content;
+
+			var escapedContent = new StringBuilder(content.Length);
+			for (int i = 0; i < content.Length; i++)
+			{
+				if (content[i] == '\u001b')
+				{
+					escapedContent.Append("\\u001b");
+				}
+				else if (content[i] == '*' && i + 1 < content.Length && content[i + 1] == '/')
+				{
+					escapedContent.Append("*\\u002f");
+					i++;
+				}
+				else
+				{
+					escapedContent.Append(content[i]);
+				}
+			}
+			return escapedContent.ToString();
 		}
 	}
 

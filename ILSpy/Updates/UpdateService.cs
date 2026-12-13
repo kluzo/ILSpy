@@ -72,53 +72,26 @@ namespace ICSharpCode.ILSpy.Updates
 
 		internal static async Task<AvailableVersionInfo> GetLatestVersionAsync(HttpClient client, Uri updateUrl)
 		{
-			string data = await GetWithRedirectsAsync(client, updateUrl).ConfigureAwait(false);
+			using var response = await client.GetAsync(updateUrl).ConfigureAwait(false);
+			response.EnsureSuccessStatusCode();
+			string data = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
 
 			var doc = XDocument.Load(new StringReader(data));
 			var bands = doc.Root!.Elements("band").ToList();
 			var currentBand = bands.FirstOrDefault(b => (string?)b.Attribute("id") == Band) ?? bands.First();
 			var version = new Version((string)currentBand.Element("latestVersion")!);
 
-			string? url = null;
 			var releaseTag = (string?)currentBand.Element("releaseTag");
-			if (releaseTag != null)
-			{
-				url = ReleaseTagBaseUrl + releaseTag;
-				// Path-traversal guard: normalised URI must still start with the expected base.
-				if (!new Uri(url).AbsoluteUri.StartsWith(ReleaseTagBaseUrl, StringComparison.Ordinal))
-					url = null;
-			}
-			else
-			{
-				url = (string?)currentBand.Element("downloadUrl");
-				if (url != null && !new Uri(url).AbsoluteUri.StartsWith(ReleaseTagBaseUrl, StringComparison.Ordinal))
-					url = null;
-			}
+			if (releaseTag == null)
+				throw new ArgumentNullException(nameof(releaseTag), "Missing releaseTag element in updates.xml");
+
+			string? url = ReleaseTagBaseUrl + releaseTag;
+			// Path-traversal guard: normalised URI must still start with the expected base.
+			if (!new Uri(url).AbsoluteUri.StartsWith(ReleaseTagBaseUrl, StringComparison.Ordinal))
+				url = null;
 
 			LatestAvailableVersion = new AvailableVersionInfo { Version = version, DownloadUrl = url };
 			return LatestAvailableVersion;
-		}
-
-		static async Task<string> GetWithRedirectsAsync(HttpClient client, Uri uri, int maxRedirects = 5)
-		{
-			for (int i = 0; i <= maxRedirects; i++)
-			{
-				using var response = await client.GetAsync(uri).ConfigureAwait(false);
-				if (response.StatusCode is HttpStatusCode.MovedPermanently
-					or HttpStatusCode.Found
-					or HttpStatusCode.TemporaryRedirect
-					or HttpStatusCode.PermanentRedirect)
-				{
-					var location = response.Headers.Location;
-					if (location == null)
-						throw new HttpRequestException($"Redirect from {uri} had no Location header");
-					uri = location.IsAbsoluteUri ? location : new Uri(uri, location);
-					continue;
-				}
-				response.EnsureSuccessStatusCode();
-				return await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-			}
-			throw new HttpRequestException($"Exceeded maximum redirect limit ({maxRedirects}).");
 		}
 
 		/// <summary>

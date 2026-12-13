@@ -18,10 +18,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.ComponentModel.DataAnnotations;
 using System.IO;
-using System.IO.Compression;
-using System.IO.MemoryMappedFiles;
 using System.Linq;
 using System.Globalization;
 using System.Reflection.Metadata;
@@ -30,9 +29,11 @@ using System.Reflection.PortableExecutable;
 using System.Threading;
 using System.Threading.Tasks;
 
+using ICSharpCode.Decompiler.Util;
 using ICSharpCode.BamlDecompiler;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
+using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.ProjectDecompiler;
 using ICSharpCode.Decompiler.DebugInfo;
 using ICSharpCode.Decompiler.Documentation;
@@ -41,18 +42,22 @@ using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.Solution;
 using ICSharpCode.Decompiler.TypeSystem;
 using ICSharpCode.ILSpyX.MermaidDiagrammer;
+using ICSharpCode.ILSpyX.Metadata;
 using ICSharpCode.ILSpyX.PdbProvider;
 
 using McMaster.Extensions.CommandLineUtils;
+using McMaster.Extensions.CommandLineUtils.Abstractions;
 
 using Microsoft.Extensions.Hosting;
+
+using LoadedPackage = ICSharpCode.ILSpyX.LoadedPackage;
 
 namespace ICSharpCode.ILSpyCmd
 {
 	[Command(Name = "ilspycmd", Description = "dotnet tool for decompiling .NET assemblies and generating portable PDBs",
 		ExtendedHelpText = @"
 Remarks:
-  -o is valid with every option and required when using -p.
+  -o is valid with every option and required when using -p or -d.
 
 Examples:
     Decompile assembly to console out.
@@ -81,18 +86,50 @@ Examples:
     Extract a single resource. If the name ends with .baml, the output is decompiled XAML; otherwise raw bytes.
         ilspycmd sample.dll --resource sample.g.resources/mainwindow.baml -o c:\decompiled
 
-    Decompile assembly as a compilable project and convert all BAML resources to XAML Page items.
-        ilspycmd sample.dll -p -o c:\decompiled --decompile-baml
+    Decompile assembly as a compilable project. BAML resources become XAML Page items.
+        ilspycmd sample.dll -p -o c:\decompiled
 ")]
 	[HelpOption("-h|--help")]
-	[ProjectOptionRequiresOutputDirectoryValidation]
+	[OutputDirectoryRequiredValidation]
 	[VersionOptionFromMember("-v|--version", Description = "Show version of ICSharpCode.Decompiler used.",
 		MemberName = nameof(DecompilerVersion))]
 	class ILSpyCmdProgram
 	{
 		// https://natemcmaster.github.io/CommandLineUtils/docs/advanced/generic-host.html
 		// https://github.com/natemcmaster/CommandLineUtils/blob/main/docs/samples/dependency-injection/generic-host/Program.cs
-		public static Task<int> Main(string[] args) => new HostBuilder().RunCommandLineApplicationAsync<ILSpyCmdProgram>(args);
+		public static async Task<int> Main(string[] args)
+		{
+			try
+			{
+				return await new HostBuilder().RunCommandLineApplicationAsync<ILSpyCmdProgram>(args, app => {
+					InstantiateValueParsers(app.ValueParsers);
+					// McMaster reports a failed validation (e.g. -p without -o, a missing input file) and
+					// returns 1; usage mistakes exit with EX_USAGE like every other usage error here.
+					var reportValidationError = app.ValidationErrorHandler;
+					app.ValidationErrorHandler = result => {
+						reportValidationError(result);
+						return ProgramExitCodes.EX_USAGE;
+					};
+				});
+			}
+			catch (CommandParsingException ex)
+			{
+				// An unknown option or an option value that does not parse. CommandLineApplication.Execute
+				// reports these as a usage error, but the generic host lets them escape.
+				Console.Error.WriteLine(ex.Message);
+				return ProgramExitCodes.EX_USAGE;
+			}
+		}
+
+		// McMaster looks up the value parser of every option type at runtime through MakeGenericMethod.
+		// Under Native AOT that only works for generic instantiations the compiler has generated, and
+		// it does not generate them for value types that nothing references statically. These direct
+		// calls cover the value-typed options of this class (the result is cached by the provider).
+		static void InstantiateValueParsers(ValueParserProvider parsers)
+		{
+			parsers.GetParser<(bool IsSet, string Value)>();
+			parsers.GetParser<LanguageVersion>();
+		}
 
 		[FilesExist]
 		[Required]
@@ -117,6 +154,17 @@ Examples:
 		[Option("--il-sequence-points", "Show IL with sequence points. Implies -il.", CommandOptionType.NoValue)]
 		public bool ShowILSequencePointsFlag { get; }
 
+#if DEBUG
+		// ILAst is the decompiler's own working representation: it exists to debug transforms
+		// while developing ILSpy, so - like the UI's Debug Steps pane - it ships in debug builds
+		// only and is absent from the released tool.
+		[Option("--ilast", "Show the decompiler's intermediate representation (ILAst) of method bodies, after the full IL transform pipeline. Select what to dump with --type or --member; without either, every method of the assembly is dumped.", CommandOptionType.NoValue)]
+		public bool ShowILAstFlag { get; }
+
+		[Option("--after-transform <name-or-index>", "Stop the IL transform pipeline after the named transform (or after the transform at the given 1-based pipeline index) and show the ILAst at that point. Implies --ilast. Pass an unknown name to list the pipeline.", CommandOptionType.SingleValue)]
+		public string AfterTransformName { get; }
+#endif
+
 		[Option("-genpdb|--generate-pdb", "Generate PDB.", CommandOptionType.NoValue)]
 		public bool CreateDebugInfoFlag { get; }
 
@@ -133,13 +181,16 @@ Examples:
 		[Option("--resource <name>", "Extract a single resource by name (as printed by --list-resources). Resources whose name ends with '.baml' are decompiled to XAML.", CommandOptionType.SingleValue)]
 		public string ResourceName { get; }
 
-		[Option("--decompile-baml", "When used with -p, decompile BAML resources to XAML files (Page items) instead of leaving them as raw byte streams.", CommandOptionType.NoValue)]
+		[Option("--decompile-baml", "Deprecated: -p decompiles BAML resources to XAML files (Page items) on its own. Accepted so that existing scripts keep working.", CommandOptionType.NoValue)]
 		public bool DecompileBamlFlag { get; }
 
 		[Option("--dump-table <table>", "Dump a metadata table: prints RID, token, names, heap offsets and coded indexes of every row. <table> is the ECMA-335 table name (e.g. TypeDef, Property, MethodSemantics; case-insensitive) or table number (decimal or 0x-prefixed hex, e.g. 0x17).", CommandOptionType.SingleValue)]
 		public string DumpTableName { get; }
 
-		[Option("--json", "Output as JSON. Currently only supported together with --dump-table.", CommandOptionType.NoValue)]
+		[Option("--dump-pdb", "Dump the debug information of the assembly's PDB: documents, per-method sequence points, the scope tree with its variables, constants and imports, and custom debug information. Reads both Portable and Windows PDBs. Use -usepdb:<file> to point at a PDB that is not next to the assembly.", CommandOptionType.NoValue)]
+		public bool DumpPdbFlag { get; }
+
+		[Option("--json", "Output as JSON. Only supported together with --dump-table or --dump-pdb.", CommandOptionType.NoValue)]
 		public bool JsonOutputFlag { get; }
 
 		public string DecompilerVersion => "ilspycmd: " + typeof(ILSpyCmdProgram).Assembly.GetName().Version.ToString() +
@@ -176,6 +227,9 @@ Examples:
 
 		[Option("-d|--dump-package", "Dump package assemblies into a folder. This requires the output directory option.", CommandOptionType.NoValue)]
 		public bool DumpPackageFlag { get; }
+
+		[Option("--bundle-entry <name>", "The assembly inside a single-file bundle (or other package) to work on, as printed when such a file is passed without this option. Ignored for input files that are not packages.", CommandOptionType.SingleValue)]
+		public string BundleEntryName { get; }
 
 		[Option("--nested-directories", "Use nested directories for namespaces.", CommandOptionType.NoValue)]
 		public bool NestedDirectories { get; }
@@ -245,9 +299,9 @@ Examples:
 				Directory.CreateDirectory(outputDirectory);
 			}
 
-			if (JsonOutputFlag && DumpTableName == null)
+			if (JsonOutputFlag && DumpTableName == null && !DumpPdbFlag)
 			{
-				app.Error.WriteLine("The --json option is currently only supported together with --dump-table.");
+				app.Error.WriteLine("The --json option is only supported together with --dump-table or --dump-pdb.");
 				return ProgramExitCodes.EX_USAGE;
 			}
 
@@ -257,14 +311,18 @@ Examples:
 				{
 					if (InputAssemblyNames.Length == 1)
 					{
-						string projectFileName = Path.Combine(outputDirectory, Path.GetFileNameWithoutExtension(InputAssemblyNames[0]) + ".csproj");
+						string projectName = Path.GetFileNameWithoutExtension(InputAssemblyNames[0]);
+						string projectFileName = Path.Combine(outputDirectory, PathUtilities.CleanUpFileName(projectName, ".csproj"));
 						DecompileAsProject(InputAssemblyNames[0], projectFileName);
 						return ExitCodeForDecompilationErrors();
 					}
 					var projects = new List<ProjectItem>();
 					foreach (var file in InputAssemblyNames)
 					{
-						string projectFileName = Path.Combine(outputDirectory, Path.GetFileNameWithoutExtension(file), Path.GetFileNameWithoutExtension(file) + ".csproj");
+						string projectName = Path.GetFileNameWithoutExtension(file);
+						string projectDirectoryName = PathUtilities.CleanUpDirectoryName(projectName);
+						string projectFileName = Path.Combine(outputDirectory, projectDirectoryName,
+							PathUtilities.CleanUpFileName(projectName, ".csproj"));
 						Directory.CreateDirectory(Path.GetDirectoryName(projectFileName));
 						ProjectId projectId = DecompileAsProject(file, projectFileName);
 						projects.Add(new ProjectItem(projectFileName, projectId.PlatformName, projectId.Guid, projectId.TypeGuid));
@@ -302,6 +360,11 @@ Examples:
 					}
 					return ExitCodeForDecompilationErrors();
 				}
+			}
+			catch (PackageEntryRequiredException ex)
+			{
+				app.Error.WriteLine(ex.Message);
+				return ex.ExitCode;
 			}
 			catch (Exception ex)
 			{
@@ -341,12 +404,27 @@ Examples:
 				{
 					if (outputDirectory != null)
 					{
-						string outputName = Path.GetFileNameWithoutExtension(fileName);
-						output = File.CreateText(Path.Combine(outputDirectory, outputName) + ".il");
+						output = File.CreateText(Path.Combine(outputDirectory, GetCodeOutputName(fileName, ".il")));
 					}
 
-					return ShowIL(fileName, output);
+					return ShowIL(fileName, output, app);
 				}
+#if DEBUG
+				else if (ShowILAstFlag || AfterTransformName != null)
+				{
+					if (outputDirectory != null)
+					{
+						// per-file writer, disposed here: the shared 'output' is only closed once
+						// at the end of the run, which would lose the buffered tail of every file
+						// but the last when dumping multiple assemblies
+						string outputName = Path.GetFileNameWithoutExtension(fileName);
+						using var ilastOutput = File.CreateText(Path.Combine(outputDirectory, outputName) + ".ilast");
+						return ShowILAst(fileName, ilastOutput, app);
+					}
+
+					return ShowILAst(fileName, output, app);
+				}
+#endif
 				else if (CreateDebugInfoFlag)
 				{
 					string pdbFileName = null;
@@ -389,17 +467,40 @@ Examples:
 						return ProgramExitCodes.EX_USAGE;
 					}
 
+					// a standalone Portable PDB is a valid input here: it carries the debug tables
+					using var tableModule = InputFileLoader.LoadMetadata(fileName, BundleEntryName);
+
+					try
+					{
+						if (outputDirectory != null)
+						{
+							// per-file writer, disposed here: the shared 'output' is only closed once
+							// at the end of the run, which would lose the buffered tail of every file
+							// but the last when dumping multiple assemblies
+							string outputName = Path.GetFileNameWithoutExtension(fileName);
+							using var tableOutput = File.CreateText(Path.Combine(outputDirectory, outputName) + $".{table}.{(JsonOutputFlag ? "json" : "txt")}");
+							return MetadataTableDumper.DumpTable(tableModule, tableOutput, table, JsonOutputFlag);
+						}
+
+						return MetadataTableDumper.DumpTable(tableModule, output, table, JsonOutputFlag);
+					}
+					catch (MetadataTableDumper.NoPortableDebugMetadataException ex)
+					{
+						app.Error.WriteLine(ex.Message);
+						return ProgramExitCodes.EX_NOINPUT;
+					}
+				}
+				else if (DumpPdbFlag)
+				{
 					if (outputDirectory != null)
 					{
-						// per-file writer, disposed here: the shared 'output' is only closed once
-						// at the end of the run, which would lose the buffered tail of every file
-						// but the last when dumping multiple assemblies
+						// per-file writer, disposed here, for the same reason as in --dump-table
 						string outputName = Path.GetFileNameWithoutExtension(fileName);
-						using var tableOutput = File.CreateText(Path.Combine(outputDirectory, outputName) + $".{table}.{(JsonOutputFlag ? "json" : "txt")}");
-						return MetadataTableDumper.DumpTable(fileName, tableOutput, table, JsonOutputFlag);
+						using var pdbOutput = File.CreateText(Path.Combine(outputDirectory, outputName) + $".pdb.{(JsonOutputFlag ? "json" : "txt")}");
+						return DumpPdb(fileName, pdbOutput, app);
 					}
 
-					return MetadataTableDumper.DumpTable(fileName, output, table, JsonOutputFlag);
+					return DumpPdb(fileName, output, app);
 				}
 				else
 				{
@@ -411,9 +512,7 @@ Examples:
 
 					if (outputDirectory != null)
 					{
-						string outputName = Path.GetFileNameWithoutExtension(fileName);
-						output = File.CreateText(Path.Combine(outputDirectory,
-							(string.IsNullOrEmpty(TypeName) ? outputName : TypeName) + ".decompiled.cs"));
+						output = File.CreateText(Path.Combine(outputDirectory, GetCodeOutputName(fileName, ".decompiled.cs")));
 					}
 
 					if (MemberIdString != null)
@@ -424,6 +523,16 @@ Examples:
 					return Decompile(fileName, output, TypeName);
 				}
 			}
+		}
+
+		/// <summary>
+		/// The type name comes from the command line and may contain path components, so it is
+		/// cleaned up as a single file name to keep the output inside the output directory.
+		/// </summary>
+		string GetCodeOutputName(string fileName, string extension)
+		{
+			string inputName = string.IsNullOrEmpty(TypeName) ? Path.GetFileNameWithoutExtension(fileName) : TypeName;
+			return PathUtilities.CleanUpFileName(inputName, extension);
 		}
 
 		private static string ResolveOutputDirectory(string outputDirectory)
@@ -510,15 +619,33 @@ Examples:
 			return decompilerSettings;
 		}
 
-		CSharpDecompiler GetDecompiler(string assemblyFileName)
+		/// <summary>
+		/// Loads the module to work on. A package (single-file bundle, archive) is not an
+		/// assembly: the entry to use must be named with --bundle-entry.
+		/// </summary>
+		PEFile LoadInputModule(string assemblyFileName, bool applyWinRTProjections = true)
 		{
-			var module = new PEFile(assemblyFileName);
+			return InputFileLoader.Load(assemblyFileName, BundleEntryName, applyWinRTProjections);
+		}
+
+		CSharpDecompiler GetDecompiler(string assemblyFileName) => GetDecompiler(assemblyFileName, out _);
+
+		CSharpDecompiler GetDecompiler(string assemblyFileName, out DecompilerSettings settings)
+		{
+			var module = LoadInputModule(assemblyFileName);
 			var resolver = new UniversalAssemblyResolver(assemblyFileName, false, module.Metadata.DetectTargetFrameworkId());
 			foreach (var path in (ReferencePaths ?? Array.Empty<string>()))
 			{
 				resolver.AddSearchDirectory(path);
 			}
-			return new CSharpDecompiler(assemblyFileName, resolver, GetSettings(module)) {
+			settings = GetSettings(module);
+			if (!settings.ApplyWindowsRuntimeProjections)
+			{
+				// Whether the projections are wanted is only known once the settings have been
+				// read, which needs the module: load it again to get the metadata as stored.
+				module = LoadInputModule(assemblyFileName, applyWinRTProjections: false);
+			}
+			return new CSharpDecompiler(module, resolver, settings) {
 				DebugInfoProvider = TryLoadPDB(module)
 			};
 		}
@@ -538,7 +665,7 @@ Examples:
 
 		int ListResources(string assemblyFileName, TextWriter output)
 		{
-			var module = new PEFile(assemblyFileName);
+			var module = LoadInputModule(assemblyFileName);
 			foreach (var path in ResourceExtensions.EnumerateResourcePaths(module))
 			{
 				output.WriteLine(path);
@@ -548,7 +675,7 @@ Examples:
 
 		int ExtractResource(string assemblyFileName, string resourceName, TextWriter output, string outputDirectory, CommandLineApplication app)
 		{
-			var module = new PEFile(assemblyFileName);
+			var module = LoadInputModule(assemblyFileName);
 			if (!ResourceExtensions.TryGetResource(module, resourceName, out object value))
 			{
 				app.Error.WriteLine($"Resource '{resourceName}' not found.");
@@ -572,7 +699,7 @@ Examples:
 				var xaml = ResourceExtensions.DecompileBaml(module, resolver, bamlStream, bamlSettings, CancellationToken.None);
 				if (outputDirectory != null)
 				{
-					string xamlFile = WholeProjectDecompiler.SanitizeFileName(Path.GetFileNameWithoutExtension(resourceName) + ".xaml");
+					string xamlFile = PathUtilities.SanitizeRelativePath(Path.GetFileNameWithoutExtension(resourceName) + ".xaml");
 					string fullPath = Path.Combine(outputDirectory, xamlFile);
 					xaml.Save(fullPath);
 				}
@@ -587,7 +714,7 @@ Examples:
 			{
 				if (outputDirectory != null)
 				{
-					string fileName = WholeProjectDecompiler.SanitizeFileName(Path.GetFileName(resourceName));
+					string fileName = PathUtilities.SanitizeRelativePath(Path.GetFileName(resourceName));
 					string fullPath = Path.Combine(outputDirectory, fileName);
 					File.WriteAllBytes(fullPath, binary);
 				}
@@ -603,7 +730,7 @@ Examples:
 				string text = value as string ?? value?.ToString() ?? string.Empty;
 				if (outputDirectory != null)
 				{
-					string fileName = WholeProjectDecompiler.SanitizeFileName(Path.GetFileName(resourceName));
+					string fileName = PathUtilities.SanitizeRelativePath(Path.GetFileName(resourceName));
 					string fullPath = Path.Combine(outputDirectory, fileName);
 					File.WriteAllText(fullPath, text);
 				}
@@ -615,17 +742,189 @@ Examples:
 			return 0;
 		}
 
-		int ShowIL(string assemblyFileName, TextWriter output)
+		/// <summary>
+		/// Disassembles the module, or the type (--type) or member(s) (--member) selected from it,
+		/// applying the same selection rules as the C# output.
+		/// </summary>
+		int ShowIL(string assemblyFileName, TextWriter output, CommandLineApplication app)
 		{
-			var module = new PEFile(assemblyFileName);
+			if (MemberIdString != null && TypeName != null)
+			{
+				app.Error.WriteLine("The --type and --member options are mutually exclusive.");
+				return ProgramExitCodes.EX_USAGE;
+			}
+
+			// The type system resolves the selection; its module is the one the handles belong to.
+			CSharpDecompiler decompiler = GetDecompiler(assemblyFileName);
+			var module = decompiler.TypeSystem.MainModule.MetadataFile;
 			output.WriteLine($"// IL code: {module.Name}");
 			var disassembler = new ReflectionDisassembler(new PlainTextOutput(output), CancellationToken.None) {
-				DebugInfo = TryLoadPDB(module),
+				DebugInfo = decompiler.DebugInfoProvider,
 				ShowSequencePoints = ShowILSequencePointsFlag,
 			};
+
+			if (MemberIdString != null)
+			{
+				if (!TryResolveMembers(decompiler.TypeSystem, MemberIdString, out var handles, out string error))
+				{
+					Console.Error.WriteLine(error);
+					return ProgramExitCodes.EX_DATAERR;
+				}
+
+				// A short-form id names an overload group; see DecompileMember for why every
+				// member is shown and why the output has to say so.
+				if (handles.Length > 1)
+				{
+					output.WriteLine($"// '{MemberIdString.Trim()}' names {handles.Length} members; all of them are shown below.");
+					foreach (var member in handles)
+					{
+						output.WriteLine($"// {module.GetIdString(member)}");
+					}
+					output.WriteLine();
+				}
+
+				bool first = true;
+				foreach (var member in handles)
+				{
+					if (!first)
+						output.WriteLine();
+					DisassembleEntity(disassembler, module, member, output);
+					first = false;
+				}
+				return 0;
+			}
+
+			if (TypeName != null)
+			{
+				if (!TryResolveType(decompiler.TypeSystem, TypeName, out ITypeDefinition typeDefinition, out string error))
+				{
+					Console.Error.WriteLine(error);
+					return ProgramExitCodes.EX_DATAERR;
+				}
+				disassembler.DisassembleType(module, (TypeDefinitionHandle)typeDefinition.MetadataToken);
+				return 0;
+			}
+
 			disassembler.WriteModuleContents(module);
 			return 0;
 		}
+
+		/// <summary>
+		/// Writes one entity the way the UI's IL view does: a property or event is followed by
+		/// its accessor methods, since the entity definition alone carries no code.
+		/// </summary>
+		static void DisassembleEntity(ReflectionDisassembler disassembler, MetadataFile module, EntityHandle handle, TextWriter output)
+		{
+			switch (handle.Kind)
+			{
+				case HandleKind.TypeDefinition:
+					disassembler.DisassembleType(module, (TypeDefinitionHandle)handle);
+					break;
+				case HandleKind.MethodDefinition:
+					disassembler.DisassembleMethod(module, (MethodDefinitionHandle)handle);
+					break;
+				case HandleKind.FieldDefinition:
+					disassembler.DisassembleField(module, (FieldDefinitionHandle)handle);
+					break;
+				case HandleKind.PropertyDefinition:
+					disassembler.DisassembleProperty(module, (PropertyDefinitionHandle)handle);
+					var propertyAccessors = module.Metadata.GetPropertyDefinition((PropertyDefinitionHandle)handle).GetAccessors();
+					DisassembleAccessor(propertyAccessors.Getter);
+					DisassembleAccessor(propertyAccessors.Setter);
+					break;
+				case HandleKind.EventDefinition:
+					disassembler.DisassembleEvent(module, (EventDefinitionHandle)handle);
+					var eventAccessors = module.Metadata.GetEventDefinition((EventDefinitionHandle)handle).GetAccessors();
+					DisassembleAccessor(eventAccessors.Adder);
+					DisassembleAccessor(eventAccessors.Remover);
+					DisassembleAccessor(eventAccessors.Raiser);
+					break;
+				default:
+					throw new NotSupportedException($"Cannot disassemble a {handle.Kind} handle.");
+			}
+
+			void DisassembleAccessor(MethodDefinitionHandle accessor)
+			{
+				if (accessor.IsNil)
+					return;
+				output.WriteLine();
+				disassembler.DisassembleMethod(module, accessor);
+			}
+		}
+
+#if DEBUG
+		int ShowILAst(string assemblyFileName, TextWriter output, CommandLineApplication app)
+		{
+			if (MemberIdString != null && TypeName != null)
+			{
+				app.Error.WriteLine("The --type and --member options are mutually exclusive.");
+				return ProgramExitCodes.EX_USAGE;
+			}
+
+			int transformCount = ILAstDumper.TransformCount;
+			if (AfterTransformName != null
+				&& !ILAstDumper.TryResolveTransformCount(AfterTransformName, out transformCount, out string transformError))
+			{
+				app.Error.WriteLine(transformError);
+				return ProgramExitCodes.EX_USAGE;
+			}
+
+			CSharpDecompiler decompiler = GetDecompiler(assemblyFileName, out var settings);
+			var mainModule = decompiler.TypeSystem.MainModule;
+			var metadata = mainModule.MetadataFile.Metadata;
+			IEnumerable<IMethod> methods;
+
+			if (MemberIdString != null)
+			{
+				if (!TryResolveMembers(decompiler.TypeSystem, MemberIdString, out var handles, out string error))
+				{
+					Console.Error.WriteLine(error);
+					return ProgramExitCodes.EX_DATAERR;
+				}
+				// The short form of an overloaded method names the whole group; dumping every
+				// body beats picking one of them silently.
+				var resolved = handles.Where(h => h.Kind == HandleKind.MethodDefinition).ToArray();
+				if (resolved.Length == 0)
+				{
+					Console.Error.WriteLine($"'{MemberIdString}' does not name a method; ILAst exists for method bodies only.");
+					return ProgramExitCodes.EX_DATAERR;
+				}
+				if (resolved.Length > 1)
+				{
+					Console.Error.WriteLine($"'{MemberIdString.Trim()}' names {resolved.Length} methods; the ILAst of each is written below.");
+				}
+				methods = resolved.Select(h => mainModule.GetDefinition((MethodDefinitionHandle)h)).ToArray();
+			}
+			else if (TypeName != null)
+			{
+				if (!TryResolveType(decompiler.TypeSystem, TypeName, out ITypeDefinition typeDefinition, out string error))
+				{
+					Console.Error.WriteLine(error);
+					return ProgramExitCodes.EX_DATAERR;
+				}
+				// via the metadata handles, not ITypeDefinition.Methods: the latter drops every
+				// method that has method semantics, i.e. all property and event accessors
+				methods = metadata.GetTypeDefinition((TypeDefinitionHandle)typeDefinition.MetadataToken)
+					.GetMethods().Select(mainModule.GetDefinition);
+			}
+			else
+			{
+				methods = metadata.MethodDefinitions.Select(mainModule.GetDefinition);
+			}
+
+			var textOutput = new PlainTextOutput(output);
+			var dumper = new ILAstDumper();
+			var errors = new List<DecompilerException>();
+			foreach (var method in methods)
+			{
+				var error = dumper.WriteMethod(decompiler, settings, method, transformCount, textOutput, CancellationToken.None);
+				if (error != null)
+					errors.Add(error);
+			}
+			ReportDecompilationErrors(assemblyFileName, errors);
+			return 0;
+		}
+#endif
 
 		readonly List<DecompilerException> decompilationErrors = new();
 
@@ -657,7 +956,7 @@ Examples:
 
 		ProjectId DecompileAsProject(string assemblyFileName, string projectFileName)
 		{
-			var module = new PEFile(assemblyFileName);
+			var module = LoadInputModule(assemblyFileName);
 			var resolver = new UniversalAssemblyResolver(assemblyFileName, false, module.Metadata.DetectTargetFrameworkId());
 			foreach (var path in (ReferencePaths ?? Array.Empty<string>()))
 			{
@@ -665,19 +964,14 @@ Examples:
 			}
 			var settings = GetSettings(module);
 			var debugInfo = TryLoadPDB(module);
-			WholeProjectDecompiler decompiler;
-			if (DecompileBamlFlag)
-			{
-				var bamlTypeSystem = new BamlDecompilerTypeSystem(module, resolver);
-				var bamlSettings = new BamlDecompilerSettings {
-					ThrowOnAssemblyResolveErrors = settings.ThrowOnAssemblyResolveErrors
-				};
-				decompiler = new BamlAwareWholeProjectDecompiler(settings, resolver, resolver, debugInfo, bamlTypeSystem, bamlSettings);
-			}
-			else
-			{
-				decompiler = new WholeProjectDecompiler(settings, resolver, null, resolver, debugInfo);
-			}
+			// A WPF assembly keeps its XAML as BAML, so a project exported without converting it
+			// back is missing every window and page it is made of.
+			var bamlTypeSystem = new BamlDecompilerTypeSystem(module, resolver);
+			var bamlSettings = new BamlDecompilerSettings {
+				ThrowOnAssemblyResolveErrors = settings.ThrowOnAssemblyResolveErrors
+			};
+			WholeProjectDecompiler decompiler = new BamlAwareWholeProjectDecompiler(settings, resolver, resolver,
+				debugInfo, bamlTypeSystem, bamlSettings);
 			ProjectId projectId;
 			using (var projectFileWriter = new StreamWriter(File.Create(projectFileName)))
 				projectId = decompiler.DecompileProject(module, Path.GetDirectoryName(projectFileName), projectFileWriter);
@@ -711,13 +1005,34 @@ Examples:
 		{
 			CSharpDecompiler decompiler = GetDecompiler(assemblyFileName);
 
-			if (!TryResolveMember(decompiler.TypeSystem, idOrToken, out EntityHandle handle, out string error))
+			if (!TryResolveMembers(decompiler.TypeSystem, idOrToken, out var handles, out string error))
 			{
 				Console.Error.WriteLine(error);
 				return ProgramExitCodes.EX_DATAERR;
 			}
 
-			output.Write(decompiler.DecompileAsString(handle));
+			// A short-form id names an overload group. Showing every member beats making the
+			// user re-run with a full signature, but the output must say so: otherwise several
+			// members arrive with nothing explaining why more than one was asked for.
+			if (handles.Length > 1)
+			{
+				var metadataFile = decompiler.TypeSystem.MainModule.MetadataFile;
+				output.WriteLine($"// '{idOrToken.Trim()}' names {handles.Length} members; all of them are shown below.");
+				foreach (var member in handles)
+				{
+					output.WriteLine($"// {metadataFile.GetIdString(member)}");
+				}
+				output.WriteLine();
+			}
+
+			bool first = true;
+			foreach (var member in handles)
+			{
+				if (!first)
+					output.WriteLine();
+				output.Write(decompiler.DecompileAsString(member));
+				first = false;
+			}
 			ReportDecompilationErrors(assemblyFileName, decompiler.Errors);
 			return 0;
 		}
@@ -731,7 +1046,24 @@ Examples:
 		/// </summary>
 		static bool TryResolveMember(IDecompilerTypeSystem typeSystem, string idOrToken, out EntityHandle handle, out string error)
 		{
-			handle = default;
+			if (!TryResolveMembers(typeSystem, idOrToken, out var handles, out error))
+			{
+				handle = default;
+				return false;
+			}
+			handle = handles[0];
+			return true;
+		}
+
+		/// <summary>
+		/// As <see cref="TryResolveMember"/>, but reports every member the reference names. A
+		/// documentation id written without a parameter list names an overload group, and the
+		/// short form is what a user reaches for: spelling out the signature means knowing the
+		/// overload count beforehand, which is the thing they came here to find out.
+		/// </summary>
+		static bool TryResolveMembers(IDecompilerTypeSystem typeSystem, string idOrToken, out ImmutableArray<EntityHandle> handles, out string error)
+		{
+			handles = ImmutableArray<EntityHandle>.Empty;
 			error = null;
 			string trimmed = idOrToken.Trim();
 
@@ -758,32 +1090,55 @@ Examples:
 					error = $"Metadata token {trimmed} does not reference a type or member of this module.";
 					return false;
 				}
-				handle = candidate;
+				handles = ImmutableArray.Create(candidate);
 				return true;
 			}
 
-			IEntity entity;
+			var mainModule = typeSystem.MainModule.MetadataFile;
+			ImmutableArray<EntityHandle> found;
 			try
 			{
-				entity = IdStringProvider.FindEntity(trimmed, new SimpleTypeResolveContext(typeSystem.MainModule));
+				(_, found) = DocumentationIdSearch.Find(trimmed, new[] { mainModule });
 			}
 			catch (ReflectionNameParseException ex)
 			{
 				error = $"'{trimmed}' is not a valid documentation id string: {ex.Message}";
 				return false;
 			}
-			if (entity == null || entity.MetadataToken.IsNil)
+			if (found.IsEmpty)
 			{
-				error = $"Member '{trimmed}' was not found in this module. Expected an XML documentation id string (e.g. \"M:System.String.Concat(System.String,System.String)\") or a metadata token (e.g. 0x06000005).";
+				// "It exists, but not here" is worth saying: naming the assembly it does live in
+				// tells the user which one to point at, where a bare not-found leaves them
+				// guessing whether they mistyped the id.
+				if (ResolveElsewhere(typeSystem, trimmed) is { } elsewhere)
+				{
+					error = $"Member '{trimmed}' is defined in '{elsewhere.AssemblyName}', not in this module.";
+					return false;
+				}
+				error = $"Member '{trimmed}' was not found in this module. Expected an XML documentation id string (e.g. \"M:System.String.Concat(System.String,System.String)\") or a metadata token (e.g. 0x06000005). The parameter list and generic arities may be left off.";
 				return false;
 			}
-			if (entity.ParentModule != typeSystem.MainModule)
-			{
-				error = $"Member '{trimmed}' is defined in '{entity.ParentModule?.AssemblyName}', not in this module.";
-				return false;
-			}
-			handle = entity.MetadataToken;
+			handles = found;
 			return true;
+		}
+
+		/// <summary>
+		/// The module that defines the given id, when it is not the one being decompiled. Only an
+		/// exact id is tried: the loose ladder exists to help someone name a member of the module
+		/// in front of them, not to go hunting through its references.
+		/// </summary>
+		static IModule ResolveElsewhere(IDecompilerTypeSystem typeSystem, string idString)
+		{
+			try
+			{
+				var entity = IdStringProvider.FindEntity(idString, new SimpleTypeResolveContext(typeSystem.MainModule));
+				if (entity != null && entity.ParentModule != typeSystem.MainModule)
+					return entity.ParentModule;
+			}
+			catch (ReflectionNameParseException)
+			{
+			}
+			return null;
 		}
 
 		/// <summary>
@@ -1001,10 +1356,8 @@ Examples:
 
 		int GeneratePdbForAssembly(string assemblyFileName, string pdbFileName, CommandLineApplication app)
 		{
-			var module = new PEFile(assemblyFileName,
-				new FileStream(assemblyFileName, FileMode.Open, FileAccess.Read),
-				PEStreamOptions.PrefetchEntireImage,
-				metadataOptions: MetadataReaderOptions.None);
+			// PDB generation works on the metadata as it is stored, so no WinRT projections here.
+			var module = LoadInputModule(assemblyFileName, applyWinRTProjections: false);
 
 			if (!PortablePdbWriter.HasCodeViewDebugDirectoryEntry(module))
 			{
@@ -1023,60 +1376,88 @@ Examples:
 
 		int DumpPackageAssemblies(string packageFileName, string outputDirectory, CommandLineApplication app)
 		{
-			using (var memoryMappedPackage = MemoryMappedFile.CreateFromFile(packageFileName, FileMode.Open, null, 0, MemoryMappedFileAccess.Read))
+			var package = LoadedPackage.FromBundle(packageFileName);
+			if (package == null)
 			{
-				using (var packageView = memoryMappedPackage.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read))
+				app.Error.WriteLine($"Cannot dump assembiles for {packageFileName}, because it is not a single file bundle.");
+				return ProgramExitCodes.EX_DATAERR;
+			}
+
+			var fileNameCounts = new Dictionary<string, int>(Platform.FileNameComparer);
+			foreach (var entry in package.Entries)
+			{
+				// An entry name is chosen by whoever built the bundle, so it only reaches the
+				// terminal with its control and formatting characters escaped.
+				string entryName = TextWriterTokenWriter.ConvertString(entry.Name);
+
+				if (entry.Name.Replace('\\', '/').Contains("../", StringComparison.Ordinal) || Path.IsPathRooted(entry.Name))
 				{
-					if (!SingleFileBundle.IsBundle(packageView, out long bundleHeaderOffset))
-					{
-						app.Error.WriteLine($"Cannot dump assembiles for {packageFileName}, because it is not a single file bundle.");
-						return ProgramExitCodes.EX_DATAERR;
-					}
+					app.Error.WriteLine($"Skipping single-file entry '{entryName}' because it might refer to a location outside of the bundle output directory.");
+					continue;
+				}
 
-					var manifest = SingleFileBundle.ReadManifest(packageView, bundleHeaderOffset);
-					foreach (var entry in manifest.Entries)
-					{
-						Stream contents;
+				Stream contents;
+				try
+				{
+					contents = entry.TryOpenStream();
+				}
+				catch (InvalidDataException ex)
+				{
+					app.Error.WriteLine(TextWriterTokenWriter.ConvertString(ex.Message));
+					return ProgramExitCodes.EX_DATAERR;
+				}
 
-						if (entry.RelativePath.Replace('\\', '/').Contains("../", StringComparison.Ordinal) || Path.IsPathRooted(entry.RelativePath))
-						{
-							app.Error.WriteLine($"Skipping single-file entry '{entry.RelativePath}' because it might refer to a location outside of the bundle output directory.");
-							continue;
-						}
-
-						if (entry.CompressedSize == 0)
-						{
-							contents = new UnmanagedMemoryStream(packageView.SafeMemoryMappedViewHandle, entry.Offset, entry.Size);
-						}
-						else
-						{
-							Stream compressedStream = new UnmanagedMemoryStream(packageView.SafeMemoryMappedViewHandle, entry.Offset, entry.CompressedSize);
-							Stream decompressedStream = new MemoryStream((int)entry.Size);
-							using (var deflateStream = new DeflateStream(compressedStream, CompressionMode.Decompress))
-							{
-								deflateStream.CopyTo(decompressedStream);
-							}
-
-							if (decompressedStream.Length != entry.Size)
-							{
-								app.Error.WriteLine($"Corrupted single-file entry '{entry.RelativePath}'. Declared decompressed size '{entry.Size}' is not the same as actual decompressed size '{decompressedStream.Length}'.");
-								return ProgramExitCodes.EX_DATAERR;
-							}
-
-							decompressedStream.Seek(0, SeekOrigin.Begin);
-							contents = decompressedStream;
-						}
-
-						string target = Path.Combine(outputDirectory, entry.RelativePath);
-						Directory.CreateDirectory(Path.GetDirectoryName(target));
-						using (var fileStream = File.Create(target))
-						{
-							contents.CopyTo(fileStream);
-						}
-					}
+				// A folder of entries under their own names can be a Git repository or a build root.
+				// Sanitizing is not injective, so a name already written gets a numeric suffix.
+				string fileName = PathUtilities.SanitizeProjectResourcePath(entry.Name);
+				while (fileNameCounts.TryGetValue(fileName, out int index))
+				{
+					index++;
+					fileNameCounts[fileName] = index;
+					fileName = PathUtilities.AppendFileNameSuffix(fileName, index);
+				}
+				fileNameCounts.Add(fileName, 1);
+				// Either slash separates the components of an entry name, so writing the
+				// platform's separator in its place is not a change of name.
+				if (fileName != entry.Name.Replace('\\', '/').Replace('/', Path.DirectorySeparatorChar))
+				{
+					app.Out.WriteLine($"Writing single-file entry '{entryName}' as '{fileName}'.");
+				}
+				string target = Path.Combine(outputDirectory, fileName);
+				Directory.CreateDirectory(Path.GetDirectoryName(target));
+				using (var fileStream = File.Create(target))
+				{
+					contents.CopyTo(fileStream);
 				}
 			}
 
+			return 0;
+		}
+
+		int DumpPdb(string assemblyFileName, TextWriter output, CommandLineApplication app)
+		{
+			try
+			{
+				string pdbFileName = InputPDBFile.IsSet ? InputPDBFile.Value : null;
+				if (InputFileLoader.TryLoadPackageEntry(assemblyFileName, BundleEntryName, applyWinRTProjections: false, out var module))
+				{
+					using (module)
+					{
+						var image = module.Reader.GetEntireImage().GetContent().ToArray();
+						using var assemblyStream = new MemoryStream(image, writable: false);
+						PdbDumper.Dump(assemblyStream, module.FileName, pdbFileName, output, JsonOutputFlag);
+					}
+				}
+				else
+				{
+					PdbDumper.Dump(assemblyFileName, pdbFileName, output, JsonOutputFlag);
+				}
+			}
+			catch (PdbDumper.NoDebugSymbolsException ex)
+			{
+				app.Error.WriteLine(ex.Message);
+				return ProgramExitCodes.EX_NOINPUT;
+			}
 			return 0;
 		}
 

@@ -37,7 +37,11 @@ namespace ICSharpCode.Decompiler.Tests.TestCases.Pretty
 			public void TestB(S x, ref S y)
 			{
 				b[5, 3] = new S[10];
+#if CS71
+				b[5, 3][0] = default;
+#else
 				b[5, 3][0] = default(S);
+#endif
 				b[5, 3][1] = x;
 				b[5, 3][2] = y;
 			}
@@ -60,6 +64,15 @@ namespace ICSharpCode.Decompiler.Tests.TestCases.Pretty
 			int[,] array = new int[65536, 65536];
 			array[0, 0] = 1;
 			array[0, 1] = 2;
+			return array;
+		}
+
+		// The store is far away from the start of the array: the initializer transform
+		// must give up without padding the skipped slots one by one.
+		public int[,] SparseStore()
+		{
+			int[,] array = new int[65536, 65536];
+			array[65535, 0] = 1;
 			return array;
 		}
 	}

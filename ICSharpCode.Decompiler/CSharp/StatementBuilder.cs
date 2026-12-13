@@ -90,7 +90,18 @@ namespace ICSharpCode.Decompiler.CSharp
 
 		protected override TranslatedStatement Default(ILInstruction inst)
 		{
-			return new ExpressionStatement(exprBuilder.Translate(inst))
+			Expression expr = exprBuilder.Translate(inst);
+			if (!settings.UseRefLocalsForAccurateOrderOfEvaluation
+				&& expr is DirectionExpression dir)
+			{
+				// Top-level "ref" (e.g. result if ldelema is unused)
+				// would get turned into ref-local by DeclareVariables.
+				// If ref locals aren't supported; remove the "ref",
+				// introducing a load. This way we create compilable code
+				// while preserving the bounds check of the ldelema.
+				expr = dir.Expression.Detach();
+			}
+			return new ExpressionStatement(expr)
 				.WithILInstruction(inst);
 		}
 
@@ -374,7 +385,7 @@ namespace ICSharpCode.Decompiler.CSharp
 			{
 				if (currentIsIterator)
 					return new YieldBreakStatement().WithILInstruction(inst);
-				else if (!inst.Value.MatchNop())
+				if (!inst.Value.MatchNop())
 				{
 					bool isLambdaOrExprTree = currentFunction.Kind is ILFunctionKind.ExpressionTree or ILFunctionKind.Delegate;
 					var expr = exprBuilder.Translate(inst.Value, typeHint: currentResultType)
@@ -402,7 +413,17 @@ namespace ICSharpCode.Decompiler.CSharp
 					}
 				}
 				else
+				{
 					return new ReturnStatement().WithILInstruction(inst);
+				}
+			}
+			if (continueTarget != null
+				&& inst.TargetContainer.Parent is TryInstruction tryInstruction
+				&& tryInstruction.Parent is Block block
+				&& block.Instructions.LastOrDefault() is Branch branch
+				&& branch.TargetBlock == continueTarget)
+			{
+				return new ContinueStatement().WithILInstruction(inst);
 			}
 			if (!endContainerLabels.TryGetValue(inst.TargetContainer, out string? label))
 			{
@@ -423,7 +444,8 @@ namespace ICSharpCode.Decompiler.CSharp
 
 		protected internal override TranslatedStatement VisitThrow(Throw inst)
 		{
-			return new ThrowStatement(exprBuilder.Translate(inst.Argument)).WithILInstruction(inst);
+			var ex = exprBuilder.Translate(inst.Argument, typeHint: typeSystem.FindType(KnownTypeCode.Exception));
+			return new ThrowStatement(ex).WithILInstruction(inst);
 		}
 
 		protected internal override TranslatedStatement VisitRethrow(Rethrow inst)
@@ -532,11 +554,11 @@ namespace ICSharpCode.Decompiler.CSharp
 
 		protected internal override TranslatedStatement VisitUsingInstruction(UsingInstruction inst)
 		{
-			var resource = exprBuilder.Translate(inst.ResourceExpression).Expression;
+			var resource = exprBuilder.Translate(inst.ResourceExpression);
 			var transformed = TransformToForeach(inst, resource);
 			if (transformed != null)
 				return transformed.WithILInstruction(inst);
-			AstNode usingInit = resource;
+			AstNode usingInit = resource.Expression;
 			var var = inst.Variable;
 			KnownTypeCode knownTypeCode;
 			IType disposeType;
@@ -567,7 +589,7 @@ namespace ICSharpCode.Decompiler.CSharp
 					disposeInvocation = new UnaryOperatorExpression { Expression = disposeInvocation, Operator = UnaryOperatorType.Await };
 				}
 				return new BlockStatement {
-					new ExpressionStatement(new AssignmentExpression(exprBuilder.ConvertVariable(var).Expression, resource.Detach())),
+					new ExpressionStatement(new AssignmentExpression(exprBuilder.ConvertVariable(var).Expression, resource.Expression.Detach())),
 					new TryCatchStatement {
 						TryBlock = ConvertAsBlock(inst.Body),
 						FinallyBlock = new BlockStatement() {
@@ -585,6 +607,12 @@ namespace ICSharpCode.Decompiler.CSharp
 				if (var.LoadCount > 0 || var.AddressCount > 0)
 				{
 					var type = settings.AnonymousTypes && var.Type.ContainsAnonymousType() ? new SimpleType("var") : exprBuilder.ConvertType(var.Type);
+					if (!type.IsVar())
+					{
+						// Unlike "using (expr)", the declaration spells out the type, so the
+						// resource may leave conversions to it implicit.
+						resource = resource.ConvertTo(var.Type, exprBuilder, allowImplicitConversion: true);
+					}
 					var vds = new VariableDeclarationStatement(type, var.Name!, resource);
 					vds.Variables.Single().AddAnnotation(new ILVariableResolveResult(var, var.Type));
 					usingInit = vds;
@@ -615,7 +643,9 @@ namespace ICSharpCode.Decompiler.CSharp
 				m = getEnumeratorPattern.Match(resource);
 				if (!m.Success)
 				{
-					// ... or the extension GetEnumeratorPattern.
+					// ... or the extension GetEnumeratorPattern. CallBuilder writes the call this
+					// way when extension method syntax would not resolve back to the method, e.g.
+					// where two imported namespaces both offer a GetEnumerator extension.
 					m = extensionGetEnumeratorPattern.Match(resource);
 					if (!m.Success)
 						return false;
@@ -632,6 +662,10 @@ namespace ICSharpCode.Decompiler.CSharp
 				// Check if the resource expression matches the GetEnumerator pattern.
 				m = getEnumeratorPattern.Match(resource);
 				if (!m.Success)
+					return false;
+				// An extension GetEnumerator written in extension method syntax is spelled like an
+				// instance call, so the pattern alone no longer tells them apart.
+				if (resource.GetSymbol() is IMethod { IsExtensionMethod: true })
 					return false;
 			}
 			isAsync = ((MemberReferenceExpression)((InvocationExpression)resource).Target).MemberName == "GetAsyncEnumerator";
@@ -1465,7 +1499,7 @@ namespace ICSharpCode.Decompiler.CSharp
 
 		void DeclareLocalFunctions(ILFunction currentFunction, BlockContainer container, BlockStatement blockStatement)
 		{
-			foreach (var localFunction in currentFunction.LocalFunctions.OrderBy(f => f.Name))
+			foreach (var localFunction in currentFunction.LocalFunctions.OrderBy(f => f.Name, StringComparer.Ordinal))
 			{
 				if (localFunction.DeclarationScope != container)
 					continue;

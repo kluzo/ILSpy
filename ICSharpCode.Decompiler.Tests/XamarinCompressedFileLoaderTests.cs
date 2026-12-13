@@ -146,5 +146,35 @@ namespace ICSharpCode.Decompiler.Tests
 			Assert.That(result!.IsSuccess, Is.True);
 			Assert.That(result.MetadataFile, Is.Not.Null);
 		}
+
+		[Test]
+		public void ZeroOffsetMatch_IsRejected()
+		{
+			// A match offset of zero is invalid in the LZ4 block format. A decoder that tolerates
+			// it reports the declared length while leaving the match bytes unwritten, so the
+			// payload must be rejected instead of being parsed as a module.
+			byte[] original = File.ReadAllBytes(typeof(XamarinCompressedFileLoader).Assembly.Location);
+			using var compressedStream = new MemoryStream();
+			compressedStream.WriteByte(0xF0);
+			compressedStream.WriteByte(0x01);
+			compressedStream.Write(original, 0, 16);
+			compressedStream.WriteByte(0);
+			compressedStream.WriteByte(0);
+
+			int remainingLength = original.Length - 20;
+			compressedStream.WriteByte(0xF0);
+			int literalLength = remainingLength - 15;
+			while (literalLength >= 255)
+			{
+				compressedStream.WriteByte(255);
+				literalLength -= 255;
+			}
+			compressedStream.WriteByte((byte)literalLength);
+			compressedStream.Write(original, 20, remainingLength);
+
+			using var blob = BuildBlob(CompressedDataMagic, (uint)original.Length, compressedStream.ToArray());
+
+			Assert.ThrowsAsync<InvalidDataException>(() => Load(blob));
+		}
 	}
 }

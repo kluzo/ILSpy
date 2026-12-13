@@ -18,6 +18,7 @@
 
 using AwesomeAssertions;
 
+using ICSharpCode.Decompiler.Util;
 using ICSharpCode.ILSpy.Commands;
 
 using NUnit.Framework;
@@ -28,7 +29,7 @@ namespace ICSharpCode.ILSpy.Tests;
 /// The default file name offered by the save dialog must never be a reserved Windows device
 /// name (CON, PRN, AUX, NUL, COM1-9, LPT1-9) — Windows cannot create such files, so a type
 /// named "Con" would make the save crash with an IOException (issue #3775). The suggestion is
-/// produced by <c>WholeProjectDecompiler.CleanUpFileName</c>, whose sanitization rules are
+/// produced by <c>PathUtilities.CleanUpFileName</c>, whose sanitization rules are
 /// covered in depth by ICSharpCode.Decompiler.Tests (ReservedFileSystemNameTests); these tests
 /// pin the delegation and the fallback for nodes without usable text.
 /// </summary>
@@ -59,7 +60,22 @@ public class SuggestedFileNameTests
 	[Test]
 	public void Save_Code_Replaces_Invalid_File_Name_Characters()
 	{
-		SaveCodeHelper.SuggestedFileName("a/b", ".cs").Should().Be("a-b.cs");
+		SaveCodeHelper.SuggestedFileName("a/b", ".cs").Should().Be("a_b.cs");
+	}
+
+	[TestCase("IndexOf(T) : int", "IndexOf_T_.cs")]
+	[TestCase("Size() : int", "Size__.cs")]
+	[TestCase("Value : T", "Value.cs")]
+	[TestCase("Make(TKey, TValue) : KeyValuePair<TKey,TValue>", "Make_TKey__TValue_.cs")]
+	public void Save_Code_Drops_The_Member_Type_Suffix(string text, string expected)
+	{
+		SaveCodeHelper.SuggestedFileName(text, ".cs").Should().Be(expected);
+	}
+
+	[Test]
+	public void Save_Code_Keeps_Colons_That_Belong_To_The_Name()
+	{
+		SaveCodeHelper.SuggestedFileName("vector<int,std::allocator<int> >", ".cs").Should().Be("vector_int_std__allocator_int___.cs");
 	}
 
 	[Test]

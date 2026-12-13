@@ -668,10 +668,15 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 				case OpCode.SwitchInstruction:
 					return true;
 				case OpCode.LdLoc:
-					if (v.StateMachineField == null && ((LdLoc)inlinedExpression).Variable.StateMachineField != null)
+					var copiedVariable = ((LdLoc)inlinedExpression).Variable;
+					if (v.StateMachineField == null && copiedVariable.StateMachineField != null)
 					{
 						// Roslyn likes to put the result of fetching a state machine field into a temporary variable,
 						// so inline more aggressively in such cases.
+						return true;
+					}
+					if (IsHoistedCompilerTemporary(v) && IsHoistedCompilerTemporary(copiedVariable))
+					{
 						return true;
 					}
 					break;
@@ -771,6 +776,13 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 				default:
 					return false;
 			}
+		}
+
+		static bool IsHoistedCompilerTemporary(ILVariable v)
+		{
+			string name = v.StateMachineField?.Name;
+			return name != null
+				&& (name.StartsWith("<>7__wrap", StringComparison.Ordinal) || name.StartsWith("<>s__", StringComparison.Ordinal));
 		}
 
 		/// <summary>
@@ -942,11 +954,26 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 				for (int i = 0; i < childIndex; ++i)
 				{
 					ILInstruction predecessor = inst.Parent.Children[i];
-					if (!IsSafeForInlineOver(predecessor, expressionBeingMoved))
+					if (!IsSafeForInlineOver(SkipNamedArgumentStore(predecessor), expressionBeingMoved))
 						return false;
 				}
 			}
 			return true;
+		}
+
+		/// <summary>
+		/// <see cref="StLoc"/> instructions have <see cref="InstructionFlags.MayWriteLocals"/>,
+		/// which we can ignore/skip, if the target variable is a <see cref="VariableKind.NamedArgument"/>,
+		/// because it's guaranteed that these variables are only read in the FinalInstruction.
+		/// </summary>
+		static ILInstruction SkipNamedArgumentStore(ILInstruction predecessor)
+		{
+			if (predecessor is StLoc { Variable.Kind: VariableKind.NamedArgument } store)
+			{
+				Debug.Assert(predecessor.Parent is Block { Kind: BlockKind.CallWithNamedArgs });
+				return store.Value;
+			}
+			return predecessor;
 		}
 
 		/// <summary>
@@ -966,7 +993,7 @@ namespace ICSharpCode.Decompiler.IL.Transforms
 				for (int i = 0; i < childIndex; ++i)
 				{
 					ILInstruction predecessor = inst.Parent.Children[i];
-					if (predecessor != thisArg && !IsSafeForInlineOver(predecessor, expressionBeingMoved))
+					if (predecessor != thisArg && !IsSafeForInlineOver(SkipNamedArgumentStore(predecessor), expressionBeingMoved))
 						return false;
 				}
 			}

@@ -19,6 +19,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Metadata;
@@ -41,6 +42,42 @@ namespace ICSharpCode.Decompiler.Disassembler
 		CancellationToken cancellationToken;
 		bool isInType;   // whether we are currently disassembling a whole type (-> defaultCollapsed for foldings)
 		MethodBodyDisassembler methodBodyDisassembler;
+
+		static bool IsMalformedMetadataException(Exception ex)
+		{
+			return ex is BadImageFormatException
+				or ArgumentOutOfRangeException
+				or IndexOutOfRangeException
+				or FormatException;
+		}
+
+		void WriteMetadataError(string memberKind, EntityHandle handle, Exception ex)
+		{
+			output.WriteLine($"// Error disassembling {memberKind} {MetadataTokens.GetToken(handle):X8}: {ex.Message}");
+		}
+
+		void WriteMetadataFallback(string description, Exception ex)
+		{
+			output.Write('<');
+			output.Write(description);
+			output.Write(": ");
+			output.Write(ex.Message);
+			output.Write('>');
+		}
+
+		void WriteMarshalInfoSafe(MetadataReader metadata, BlobHandle handle)
+		{
+			try
+			{
+				WriteMarshalInfo(metadata.GetBlobReader(handle));
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				output.Write("/* invalid marshaling: ");
+				output.Write(ex.Message);
+				output.Write(" */ ");
+			}
+		}
 
 		public bool DetectControlStructure {
 			get => methodBodyDisassembler.DetectControlStructure;
@@ -152,21 +189,35 @@ namespace ICSharpCode.Decompiler.Disassembler
 
 		public void DisassembleMethod(MetadataFile module, MethodDefinitionHandle handle)
 		{
-			var genericContext = new MetadataGenericContext(handle, module);
-			// write method header
-			output.WriteReference(module, handle, ".method", isDefinition: true);
-			output.Write(" ");
-			DisassembleMethodHeaderInternal(module, handle, genericContext);
-			DisassembleMethodBlock(module, handle, genericContext);
+			try
+			{
+				var genericContext = new MetadataGenericContext(handle, module);
+				// write method header
+				output.WriteReference(module, handle, ".method", isDefinition: true);
+				output.Write(" ");
+				DisassembleMethodHeaderInternal(module, handle, genericContext);
+				DisassembleMethodBlock(module, handle, genericContext);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				WriteMetadataError("method", handle, ex);
+			}
 		}
 
 		public void DisassembleMethodHeader(MetadataFile module, MethodDefinitionHandle handle)
 		{
-			var genericContext = new MetadataGenericContext(handle, module);
-			// write method header
-			output.WriteReference(module, handle, ".method", isDefinition: true);
-			output.Write(" ");
-			DisassembleMethodHeaderInternal(module, handle, genericContext);
+			try
+			{
+				var genericContext = new MetadataGenericContext(handle, module);
+				// write method header
+				output.WriteReference(module, handle, ".method", isDefinition: true);
+				output.Write(" ");
+				DisassembleMethodHeaderInternal(module, handle, genericContext);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				WriteMetadataError("method", handle, ex);
+			}
 		}
 
 		void DisassembleMethodHeaderInternal(MetadataFile module, MethodDefinitionHandle handle, MetadataGenericContext genericContext)
@@ -264,10 +315,10 @@ namespace ICSharpCode.Decompiler.Disassembler
 				//return type
 				signature.Value.ReturnType(ILNameSyntax.Signature);
 			}
-			catch (BadImageFormatException)
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
 			{
 				signature = null;
-				output.Write("<bad signature>");
+				WriteMetadataFallback("bad signature", ex);
 			}
 			output.Write(' ');
 
@@ -280,7 +331,7 @@ namespace ICSharpCode.Decompiler.Disassembler
 					var marshallingDesc = firstParam.GetMarshallingDescriptor();
 					if (!marshallingDesc.IsNil)
 					{
-						WriteMarshalInfo(metadata.GetBlobReader(marshallingDesc));
+						WriteMarshalInfoSafe(metadata, marshallingDesc);
 					}
 				}
 			}
@@ -381,9 +432,28 @@ namespace ICSharpCode.Decompiler.Disassembler
 			{
 				methodBodyDisassembler.Disassemble(module, handle);
 			}
-			var declaringType = metadata.GetTypeDefinition(methodDefinition.GetDeclaringType());
-			CloseBlock("end of method " + DisassemblerHelpers.Escape(metadata.GetString(declaringType.Name))
-				+ "::" + DisassemblerHelpers.Escape(metadata.GetString(methodDefinition.Name)));
+			var declaringTypeHandle = methodDefinition.GetDeclaringType();
+			var declaringType = metadata.GetTypeDefinition(declaringTypeHandle);
+			string declaringTypeName;
+			try
+			{
+				declaringTypeName = metadata.GetString(declaringType.Name);
+			}
+			catch (Exception ex) when (ex is BadImageFormatException or ArgumentOutOfRangeException)
+			{
+				declaringTypeName = declaringTypeHandle.GetFullTypeName(metadata).ToString();
+			}
+			string methodName;
+			try
+			{
+				methodName = metadata.GetString(methodDefinition.Name);
+			}
+			catch (Exception ex) when (ex is BadImageFormatException or ArgumentOutOfRangeException)
+			{
+				methodName = $"M{metadata.GetToken(handle):x8}";
+			}
+			CloseBlock("end of method " + DisassemblerHelpers.Escape(declaringTypeName)
+				+ "::" + DisassemblerHelpers.Escape(methodName));
 		}
 
 		#region Write Security Declarations
@@ -545,16 +615,15 @@ namespace ICSharpCode.Decompiler.Disassembler
 
 				string GetDeclaringModule(TypeReferenceHandle handle)
 				{
-					var tr = reader.GetTypeReference(handle);
-					switch (tr.ResolutionScope.Kind)
+					var chain = handle.GetResolutionScopeChain(reader);
+					var resolutionScope = reader.GetTypeReference(chain[^1]).ResolutionScope;
+					switch (resolutionScope.Kind)
 					{
-						case HandleKind.TypeReference:
-							return GetDeclaringModule((TypeReferenceHandle)tr.ResolutionScope);
 						case HandleKind.AssemblyReference:
-							var asmRef = reader.GetAssemblyReference((AssemblyReferenceHandle)tr.ResolutionScope);
+							var asmRef = reader.GetAssemblyReference((AssemblyReferenceHandle)resolutionScope);
 							return asmRef.TryGetFullAssemblyName(reader, out var assemblyName) ? assemblyName : null;
 						case HandleKind.ModuleReference:
-							var modRef = reader.GetModuleReference((ModuleReferenceHandle)tr.ResolutionScope);
+							var modRef = reader.GetModuleReference((ModuleReferenceHandle)resolutionScope);
 							return reader.GetString(modRef.Name);
 						default:
 							return null;
@@ -633,7 +702,7 @@ namespace ICSharpCode.Decompiler.Disassembler
 								{
 									if (i + 1 == name.Length)
 										return type;
-									typeDefinitions = typeDef.GetNestedTypes();
+									typeDefinitions = typeDef.GetNestedTypes(metadata, type);
 									goto restart;
 								}
 							}
@@ -1115,9 +1184,14 @@ namespace ICSharpCode.Decompiler.Disassembler
 				// skip return type parameter handle
 				if (p.SequenceNumber == 0)
 					continue;
+				// pi: the corresponding zero-based index of the parameter
+				int pi = p.SequenceNumber - 1;
+				// skip out-of-order or too-large parameter handles
+				if (pi < i || pi >= signature.RequiredParameterCount)
+					continue;
 
 				// fill gaps in parameter list
-				while (i < p.SequenceNumber - 1)
+				while (i < pi)
 				{
 					if (i > 0)
 					{
@@ -1129,6 +1203,7 @@ namespace ICSharpCode.Decompiler.Disassembler
 					output.WriteLocalReference("''", "param_" + (i + offset), isDefinition: true);
 					i++;
 				}
+				Debug.Assert(i == pi);
 
 				// separator
 				if (i > 0)
@@ -1149,7 +1224,7 @@ namespace ICSharpCode.Decompiler.Disassembler
 				var md = p.GetMarshallingDescriptor();
 				if (!md.IsNil)
 				{
-					WriteMarshalInfo(metadata.GetBlobReader(md));
+					WriteMarshalInfoSafe(metadata, md);
 				}
 				output.WriteLocalReference(DisassemblerHelpers.Escape(metadata.GetString(p.Name)), "param_" + (i + offset), isDefinition: true);
 				i++;
@@ -1287,6 +1362,18 @@ namespace ICSharpCode.Decompiler.Disassembler
 
 		public void DisassembleField(MetadataFile module, FieldDefinitionHandle handle)
 		{
+			try
+			{
+				DisassembleFieldCore(module, handle);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				WriteMetadataError("field", handle, ex);
+			}
+		}
+
+		void DisassembleFieldCore(MetadataFile module, FieldDefinitionHandle handle)
+		{
 			var metadata = module.Metadata;
 			var fieldDefinition = metadata.GetFieldDefinition(handle);
 			char sectionPrefix = DisassembleFieldHeaderInternal(module, handle, metadata, fieldDefinition);
@@ -1345,9 +1432,16 @@ namespace ICSharpCode.Decompiler.Disassembler
 
 		public void DisassembleFieldHeader(MetadataFile module, FieldDefinitionHandle handle)
 		{
-			var metadata = module.Metadata;
-			var fieldDefinition = metadata.GetFieldDefinition(handle);
-			DisassembleFieldHeaderInternal(module, handle, metadata, fieldDefinition);
+			try
+			{
+				var metadata = module.Metadata;
+				var fieldDefinition = metadata.GetFieldDefinition(handle);
+				DisassembleFieldHeaderInternal(module, handle, metadata, fieldDefinition);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				WriteMetadataError("field", handle, ex);
+			}
 		}
 
 		private char DisassembleFieldHeaderInternal(MetadataFile module, FieldDefinitionHandle handle, MetadataReader metadata, FieldDefinition fieldDefinition)
@@ -1364,15 +1458,24 @@ namespace ICSharpCode.Decompiler.Disassembler
 			const FieldAttributes hasXAttributes = FieldAttributes.HasDefault | FieldAttributes.HasFieldMarshal | FieldAttributes.HasFieldRVA;
 			WriteFlags(fieldDefinition.Attributes & ~(FieldAttributes.FieldAccessMask | hasXAttributes), fieldAttributes, output);
 
-			var signature = fieldDefinition.DecodeSignature(new DisassemblerSignatureTypeProvider(module, output), new MetadataGenericContext(fieldDefinition.GetDeclaringType(), module));
+			Action<ILNameSyntax> signature = null;
+			try
+			{
+				signature = fieldDefinition.DecodeSignature(new DisassemblerSignatureTypeProvider(module, output), new MetadataGenericContext(fieldDefinition.GetDeclaringType(), module));
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				signature = null;
+				WriteMetadataFallback("bad signature", ex);
+			}
 
 			var marshallingDescriptor = fieldDefinition.GetMarshallingDescriptor();
 			if (!marshallingDescriptor.IsNil)
 			{
-				WriteMarshalInfo(metadata.GetBlobReader(marshallingDescriptor));
+				WriteMarshalInfoSafe(metadata, marshallingDescriptor);
 			}
 
-			signature(ILNameSyntax.Signature);
+			signature?.Invoke(ILNameSyntax.Signature);
 			output.Write(' ');
 			var fieldName = metadata.GetString(fieldDefinition.Name);
 			output.Write(DisassemblerHelpers.Escape(fieldName));
@@ -1423,6 +1526,18 @@ namespace ICSharpCode.Decompiler.Disassembler
 
 		public void DisassembleProperty(MetadataFile module, PropertyDefinitionHandle property)
 		{
+			try
+			{
+				DisassemblePropertyCore(module, property);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				WriteMetadataError("property", property, ex);
+			}
+		}
+
+		void DisassemblePropertyCore(MetadataFile module, PropertyDefinitionHandle property)
+		{
 			var metadata = module.Metadata;
 			var propertyDefinition = metadata.GetPropertyDefinition(property);
 			PropertyAccessors accessors = DisassemblePropertyHeaderInternal(module, property, metadata, propertyDefinition);
@@ -1440,9 +1555,16 @@ namespace ICSharpCode.Decompiler.Disassembler
 
 		public void DisassemblePropertyHeader(MetadataFile module, PropertyDefinitionHandle property)
 		{
-			var metadata = module.Metadata;
-			var propertyDefinition = metadata.GetPropertyDefinition(property);
-			DisassemblePropertyHeaderInternal(module, property, metadata, propertyDefinition);
+			try
+			{
+				var metadata = module.Metadata;
+				var propertyDefinition = metadata.GetPropertyDefinition(property);
+				DisassemblePropertyHeaderInternal(module, property, metadata, propertyDefinition);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				WriteMetadataError("property", property, ex);
+			}
 		}
 
 		private PropertyAccessors DisassemblePropertyHeaderInternal(MetadataFile module, PropertyDefinitionHandle handle, MetadataReader metadata, PropertyDefinition propertyDefinition)
@@ -1453,23 +1575,38 @@ namespace ICSharpCode.Decompiler.Disassembler
 			WriteFlags(propertyDefinition.Attributes, propertyAttributes, output);
 			var accessors = propertyDefinition.GetAccessors();
 			var declaringType = metadata.GetMethodDefinition(accessors.GetAny()).GetDeclaringType();
-			var signature = propertyDefinition.DecodeSignature(new DisassemblerSignatureTypeProvider(module, output), new MetadataGenericContext(declaringType, module));
+			MethodSignature<Action<ILNameSyntax>>? signature;
+			try
+			{
+				signature = propertyDefinition.DecodeSignature(new DisassemblerSignatureTypeProvider(module, output), new MetadataGenericContext(declaringType, module));
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				signature = null;
+				WriteMetadataFallback("bad signature", ex);
+				output.Write(' ');
+			}
 
-			if (signature.Header.IsInstance)
-				output.Write("instance ");
-			signature.ReturnType(ILNameSyntax.Signature);
+			if (signature.HasValue)
+			{
+				var propertySignature = signature.Value;
+				if (propertySignature.Header.IsInstance)
+					output.Write("instance ");
+				propertySignature.ReturnType(ILNameSyntax.Signature);
+			}
 			output.Write(' ');
 			output.Write(DisassemblerHelpers.Escape(metadata.GetString(propertyDefinition.Name)));
 
 			output.Write('(');
-			if (signature.ParameterTypes.Length > 0)
+			if (signature.HasValue && signature.Value.ParameterTypes.Length > 0)
 			{
+				var propertySignature = signature.Value;
 				var parameters = metadata.GetMethodDefinition(accessors.GetAny()).GetParameters();
 				int parametersCount = accessors.Getter.IsNil ? parameters.Count - 1 : parameters.Count;
 
 				output.WriteLine();
 				output.Indent();
-				WriteParameters(metadata, parameters.Take(parametersCount), signature);
+				WriteParameters(metadata, parameters.Take(Math.Max(0, parametersCount)), propertySignature);
 				output.Unindent();
 			}
 			output.Write(')');
@@ -1496,6 +1633,18 @@ namespace ICSharpCode.Decompiler.Disassembler
 
 		public void DisassembleEvent(MetadataFile module, EventDefinitionHandle handle)
 		{
+			try
+			{
+				DisassembleEventCore(module, handle);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				WriteMetadataError("event", handle, ex);
+			}
+		}
+
+		void DisassembleEventCore(MetadataFile module, EventDefinitionHandle handle)
+		{
 			var eventDefinition = module.Metadata.GetEventDefinition(handle);
 			var accessors = eventDefinition.GetAccessors();
 			DisassembleEventHeaderInternal(module, handle, eventDefinition, accessors);
@@ -1513,9 +1662,16 @@ namespace ICSharpCode.Decompiler.Disassembler
 
 		public void DisassembleEventHeader(MetadataFile module, EventDefinitionHandle handle)
 		{
-			var eventDefinition = module.Metadata.GetEventDefinition(handle);
-			var accessors = eventDefinition.GetAccessors();
-			DisassembleEventHeaderInternal(module, handle, eventDefinition, accessors);
+			try
+			{
+				var eventDefinition = module.Metadata.GetEventDefinition(handle);
+				var accessors = eventDefinition.GetAccessors();
+				DisassembleEventHeaderInternal(module, handle, eventDefinition, accessors);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				WriteMetadataError("event", handle, ex);
+			}
 		}
 
 		private void DisassembleEventHeaderInternal(MetadataFile module, EventDefinitionHandle handle, EventDefinition eventDefinition, EventAccessors accessors)
@@ -1655,7 +1811,7 @@ namespace ICSharpCode.Decompiler.Disassembler
 					output.WriteLine();
 				}
 			}
-			var nestedTypes = Process(module, typeDefinition.GetNestedTypes());
+			var nestedTypes = Process(module, typeDefinition.GetNestedTypes(module.Metadata, type));
 			if (nestedTypes.Any())
 			{
 				output.WriteLine("// Nested Types");
@@ -1712,7 +1868,7 @@ namespace ICSharpCode.Decompiler.Disassembler
 				}
 				output.WriteLine();
 			}
-			CloseBlock("end of class " + (!typeDefinition.GetDeclaringType().IsNil ? module.Metadata.GetString(typeDefinition.Name) : typeDefinition.GetFullTypeName(module.Metadata).ToString()));
+			CloseBlock("end of class " + (!typeDefinition.GetDeclaringType().IsNil ? module.Metadata.GetString(typeDefinition.Name) : type.GetFullTypeName(module.Metadata).ToString()));
 			isInType = oldIsInType;
 		}
 
@@ -1736,7 +1892,7 @@ namespace ICSharpCode.Decompiler.Disassembler
 			const TypeAttributes masks = TypeAttributes.ClassSemanticsMask | TypeAttributes.VisibilityMask | TypeAttributes.LayoutMask | TypeAttributes.StringFormatMask;
 			WriteFlags(typeDefinition.Attributes & ~masks, typeAttributes, output);
 
-			output.Write(typeDefinition.GetDeclaringType().IsNil ? typeDefinition.GetFullTypeName(module.Metadata).ToILNameString() : DisassemblerHelpers.Escape(module.Metadata.GetString(typeDefinition.Name)));
+			output.Write(typeDefinition.GetDeclaringType().IsNil ? handle.GetFullTypeName(module.Metadata).ToILNameString() : DisassemblerHelpers.Escape(module.Metadata.GetString(typeDefinition.Name)));
 			WriteTypeParameters(output, module, genericContext, typeDefinition.GetGenericParameters());
 			output.MarkFoldStart(defaultCollapsed: !ExpandMemberDefinitions && isInType, isDefinition: isInType);
 			output.WriteLine();
@@ -1753,6 +1909,18 @@ namespace ICSharpCode.Decompiler.Disassembler
 		}
 
 		void WriteTypeParameters(ITextOutput output, MetadataFile module, MetadataGenericContext context, GenericParameterHandleCollection p)
+		{
+			try
+			{
+				WriteTypeParametersCore(output, module, context, p);
+			}
+			catch (Exception ex) when (IsMalformedMetadataException(ex))
+			{
+				WriteMetadataFallback("bad generic parameters", ex);
+			}
+		}
+
+		void WriteTypeParametersCore(ITextOutput output, MetadataFile module, MetadataGenericContext context, GenericParameterHandleCollection p)
 		{
 			if (p.Count > 0)
 			{
@@ -2149,18 +2317,10 @@ namespace ICSharpCode.Decompiler.Disassembler
 						break;
 					case HandleKind.ExportedType:
 						output.Write(".class extern ");
-						var declaringType = metadata.GetExportedType((ExportedTypeHandle)exportedType.Implementation);
-						while (true)
+						var implementationChain = exportedType.GetImplementationChain(metadata);
+						for (int i = 1; i < implementationChain.Count; i++)
 						{
-							WriteExportedType(declaringType);
-							if (declaringType.Implementation.Kind == HandleKind.ExportedType)
-							{
-								declaringType = metadata.GetExportedType((ExportedTypeHandle)declaringType.Implementation);
-							}
-							else
-							{
-								break;
-							}
+							WriteExportedType(implementationChain[i]);
 						}
 						output.WriteLine();
 						break;

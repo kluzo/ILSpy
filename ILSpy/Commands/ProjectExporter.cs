@@ -24,6 +24,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
+using ICSharpCode.Decompiler.Util;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp;
 using ICSharpCode.Decompiler.CSharp.ProjectDecompiler;
@@ -91,7 +92,8 @@ namespace ICSharpCode.ILSpy.Commands
 				if (options.GeneratePdb && solution.Success)
 				{
 					await Task.Run(() => GeneratePdbs(exportable,
-						a => Path.Combine(options.OutputDirectory, a.ShortName), settingsClone, options, report, ct), ct)
+						a => Path.Combine(options.OutputDirectory, SolutionWriter.GetProjectDirectoryName(a)),
+						settingsClone, options, report, ct), ct)
 						.ConfigureAwait(false);
 				}
 				AppendSkipReport(report, skipReport);
@@ -212,7 +214,7 @@ namespace ICSharpCode.ILSpy.Commands
 				}
 
 				var pdbFileName = Path.Combine(projectDirectory(assembly),
-					WholeProjectDecompiler.CleanUpFileName(assembly.ShortName, ".pdb"));
+					PathUtilities.CleanUpFileName(assembly.ShortName, ".pdb"));
 				try
 				{
 					using var stream = new FileStream(pdbFileName, FileMode.Create, FileAccess.Write);

@@ -80,6 +80,10 @@ public class DocumentationLinkTests
 			.FirstOrDefault(tb => tb.Classes.Contains("doc-link"));
 		link.Should().NotBeNull("a resolvable cref must render as a clickable link");
 		link!.Cursor.Should().NotBeNull("links show the hand cursor as a click affordance");
+		window.TryFindResource("ILSpy.DocLinkForeground", window.ActualThemeVariant, out var linkBrush)
+			.Should().BeTrue("doc links route their colour through a themed brush");
+		link.Foreground.Should().Be(linkBrush,
+			"a hardcoded link colour is unreadable on the dark popup background (issue #3994)");
 
 		object? navigated = null;
 		var linkClickedRaised = false;
@@ -88,10 +92,7 @@ public class DocumentationLinkTests
 		MessageBus<NavigateToReferenceEventArgs>.Subscribers += capture;
 		try
 		{
-			var centre = link.TranslatePoint(
-				new Point(link.Bounds.Width / 2, link.Bounds.Height / 2), window)!.Value;
-			window.MouseDown(centre, MouseButton.Left);
-			window.MouseUp(centre, MouseButton.Left);
+			await window.ClickAsync(() => link);
 		}
 		finally
 		{
@@ -108,10 +109,7 @@ public class DocumentationLinkTests
 	public async Task Pressing_Inside_The_Popup_To_Select_Does_Not_Close_It()
 	{
 		var (window, vm) = await TestHarness.BootAsync();
-		var coreLibName = typeof(object).Assembly.GetName().Name!;
-		var stringNode = vm.AssemblyTreeModel.FindNode<TypeTreeNode>(coreLibName, "System", "System.String");
-		vm.AssemblyTreeModel.SelectNode(stringNode);
-		await vm.DockWorkspace.WaitForDecompiledTextAsync();
+		await vm.ShowSampleAsync(typeof(DecompileSample));
 		window.UpdateLayout();
 
 		var view = window.GetVisualDescendants().OfType<DecompilerTextView>().First();
@@ -175,6 +173,75 @@ public class DocumentationLinkTests
 		window.GetVisualDescendants().OfType<TextBlock>()
 			.Should().NotContain(tb => tb.Classes.Contains("doc-link"),
 				"an unresolvable cref renders as plain text, not a dead link");
+	}
+
+	[AvaloniaTest]
+	public void Http_Href_Renders_As_A_Link()
+	{
+		var renderer = new DocumentationRenderer(
+			new CSharpAmbience(),
+			new FontFamily("Consolas, Menlo, Monospace"),
+			12);
+		renderer.AddXmlDocumentation(
+			"""<summary>See the <see href="https://example.com/docs">reference</see>.</summary>""",
+			declaringEntity: null,
+			resolver: _ => null);
+
+		var window = new Window { Content = renderer.CreateView() };
+		window.Show();
+		window.UpdateLayout();
+
+		window.GetVisualDescendants().OfType<TextBlock>()
+			.Should().Contain(tb => tb.Classes.Contains("doc-link"),
+				"an HTTP(S) href should remain a clickable documentation link");
+	}
+
+	[AvaloniaTest]
+	public void Plain_Http_Url_Renders_As_A_Link()
+	{
+		var renderer = new DocumentationRenderer(
+			new CSharpAmbience(),
+			new FontFamily("Consolas, Menlo, Monospace"),
+			12);
+		renderer.AddXmlDocumentation(
+			"<summary>Read https://example.com/docs for details.</summary>",
+			declaringEntity: null,
+			resolver: _ => null);
+
+		var window = new Window { Content = renderer.CreateView() };
+		window.Show();
+		window.UpdateLayout();
+
+		window.GetVisualDescendants().OfType<TextBlock>()
+			.Should().Contain(tb => tb.Classes.Contains("doc-link"),
+				"a plain HTTP(S) URL in documentation should be clickable");
+	}
+
+	[TestCase("file:///tmp/secret.txt")]
+	[TestCase("ms-settings:windowsupdate")]
+	[TestCase("relative/page.html")]
+	[AvaloniaTest]
+	public void Non_Http_Href_Renders_As_Plain_Text(string href)
+	{
+		var renderer = new DocumentationRenderer(
+			new CSharpAmbience(),
+			new FontFamily("Consolas, Menlo, Monospace"),
+			12);
+		renderer.AddXmlDocumentation(
+			$"<summary>See the <see href=\"{href}\">reference documentation</see>.</summary>",
+			declaringEntity: null,
+			resolver: _ => null);
+
+		var window = new Window { Content = renderer.CreateView() };
+		window.Show();
+		window.UpdateLayout();
+
+		window.GetVisualDescendants().OfType<TextBlock>()
+			.Should().NotContain(tb => tb.Classes.Contains("doc-link"),
+				"only HTTP(S) hrefs should be handed to the operating system launcher");
+		window.GetVisualDescendants().OfType<SelectableTextBlock>().First()
+			.Inlines!.Text.Should().Contain("reference documentation",
+				"a blocked href should remain readable as plain text");
 	}
 
 	[AvaloniaTest]

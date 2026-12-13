@@ -19,14 +19,17 @@
 #nullable enable
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ICSharpCode.Decompiler.Metadata
@@ -76,6 +79,8 @@ namespace ICSharpCode.Decompiler.Metadata
 		}
 
 		readonly Lazy<DotNetCorePathFinder> dotNetCorePathFinder;
+		volatile SnapshotCache? snapshotCache;
+		readonly object snapshotLock = new object();
 		readonly bool throwOnError;
 		readonly PEStreamOptions streamOptions;
 		readonly MetadataReaderOptions metadataOptions;
@@ -84,6 +89,67 @@ namespace ICSharpCode.Decompiler.Metadata
 		readonly List<string?> directories = new List<string?>();
 		static readonly List<string> gac_paths = GetGacPaths();
 		static readonly DecompilerRuntime decompilerRuntime;
+
+		/// <inheritdoc/>
+		public IDisposable? BeginSnapshot()
+		{
+			lock (snapshotLock)
+			{
+				if (snapshotCache == null)
+					snapshotCache = new SnapshotCache();
+				snapshotCache.ScopeCount++;
+				return new Snapshot(this, snapshotCache);
+			}
+		}
+
+		/// <summary>
+		/// The version folder to use inside <paramref name="basePath"/>, determined by
+		/// <paramref name="valueFactory"/> once while a snapshot is open, and on every call when none is open.
+		/// </summary>
+		internal string GetOrAddVersionFolder(string basePath, Func<string, string> valueFactory)
+		{
+			var cache = snapshotCache;
+			return cache != null ? cache.VersionFolders.GetOrAdd(basePath, valueFactory) : valueFactory(basePath);
+		}
+
+		sealed class SnapshotCache
+		{
+			public int ScopeCount;
+			public readonly ConcurrentDictionary<string, string> VersionFolders = new ConcurrentDictionary<string, string>();
+			// The VS add-in links this file without MetadataFile and Util.Platform, and it has no
+			// Resolve/ResolveModule, the only users of this cache.
+#if !VSADDIN
+			public readonly ConcurrentDictionary<string, Lazy<MetadataFile>> LoadedFiles =
+				new ConcurrentDictionary<string, Lazy<MetadataFile>>(Util.Platform.FileNameComparer);
+#endif
+		}
+
+		/// <summary>
+		/// Holds what the resolver read from the file system until all overlapping snapshots are disposed.
+		/// </summary>
+		sealed class Snapshot : IDisposable
+		{
+			readonly UniversalAssemblyResolver resolver;
+			readonly SnapshotCache cache;
+			int disposed;
+
+			public Snapshot(UniversalAssemblyResolver resolver, SnapshotCache cache)
+			{
+				this.resolver = resolver;
+				this.cache = cache;
+			}
+
+			public void Dispose()
+			{
+				if (Interlocked.Exchange(ref disposed, 1) != 0)
+					return;
+				lock (resolver.snapshotLock)
+				{
+					if (ReferenceEquals(resolver.snapshotCache, cache) && --cache.ScopeCount == 0)
+						resolver.snapshotCache = null;
+				}
+			}
+		}
 
 		public void AddSearchDirectory(string? directory)
 		{
@@ -221,7 +287,7 @@ namespace ICSharpCode.Decompiler.Metadata
 		public MetadataFile? ResolveModule(MetadataFile mainModule, string moduleName)
 		{
 			string? baseDirectory = Path.GetDirectoryName(mainModule.FileName);
-			if (baseDirectory == null)
+			if (baseDirectory == null || !IsSimpleFileName(moduleName))
 				return null;
 			string moduleFileName = Path.Combine(baseDirectory, moduleName);
 			return CreatePEFileFromFileName(moduleFileName, ex => new ResolutionException(mainModule.FileName, moduleName, moduleFileName, ex));
@@ -238,8 +304,14 @@ namespace ICSharpCode.Decompiler.Metadata
 
 			try
 			{
-				FileStream stream = new FileStream(fileName, FileMode.Open, FileAccess.Read);
-				return new PEFile(fileName, stream, streamOptions, metadataOptions);
+				var cache = snapshotCache;
+				if (cache != null)
+				{
+					string fullPath = Path.GetFullPath(fileName);
+					return cache.LoadedFiles.GetOrAdd(fullPath,
+						_ => new Lazy<MetadataFile>(() => LoadFile(fileName))).Value;
+				}
+				return LoadFile(fileName);
 			}
 			catch (BadImageFormatException ex)
 			{
@@ -252,6 +324,12 @@ namespace ICSharpCode.Decompiler.Metadata
 					throw makeException(ex);
 			}
 			return null;
+		}
+
+		private MetadataFile LoadFile(string fileName)
+		{
+			FileStream stream = new FileStream(fileName, FileMode.Open, FileAccess.Read);
+			return new PEFile(fileName, stream, streamOptions, metadataOptions);
 		}
 
 		public Task<MetadataFile?> ResolveAsync(IAssemblyReference name)
@@ -267,6 +345,11 @@ namespace ICSharpCode.Decompiler.Metadata
 
 		public override bool IsSharedAssembly(IAssemblyReference reference, [NotNullWhen(true)] out string? runtimePack)
 		{
+			if (reference.Name.IndexOfAny(invalidAssemblyNameCharacters) >= 0)
+			{
+				runtimePack = null;
+				return false;
+			}
 			return dotNetCorePathFinder.Value.TryResolveDotNetCoreShared(reference, out runtimePack) != null;
 		}
 
@@ -292,12 +375,20 @@ namespace ICSharpCode.Decompiler.Metadata
 
 		string? FindAssemblyFileCore(IAssemblyReference name)
 		{
+			if (name.Name.IndexOfAny(invalidAssemblyNameCharacters) >= 0)
+				return null;
+
 			if (name.IsWindowsRuntime)
 			{
 				return FindWindowsMetadataFile(name);
 			}
 
 			string? file;
+#if !VSADDIN
+			file = FindNextToReferencingModule(name);
+			if (file != null)
+				return file;
+#endif
 			switch (targetFrameworkIdentifier)
 			{
 				case TargetFrameworkIdentifier.NET:
@@ -307,19 +398,44 @@ namespace ICSharpCode.Decompiler.Metadata
 						goto default;
 					file = dotNetCorePathFinder.Value.TryResolveDotNetCore(name);
 					if (file != null)
-						return file;
+						break;
 					goto default;
 				case TargetFrameworkIdentifier.Silverlight:
 					if (IsZeroOrAllOnes(targetFrameworkVersion))
 						goto default;
 					file = ResolveSilverlight(name, targetFrameworkVersion);
 					if (file != null)
-						return file;
+						break;
 					goto default;
 				default:
-					return ResolveInternal(name);
+					file = ResolveInternal(name);
+					break;
 			}
+
+			return file;
 		}
+
+#if !VSADDIN
+		/// <summary>
+		/// Every other probe searches relative to the assembly being decompiled, whichever assembly
+		/// is asking. A caller that is following a chain of type forwarders needs the opposite: the
+		/// next assembly in the chain has to come from where the chain currently is, or the chain
+		/// leaves the framework it reached and can end up going in circles (issue #2054). Only a
+		/// caller that knows it is repairing such a chain asks for this, by setting
+		/// <see cref="AssemblyReference.PreferNextToReferencingModule"/>.
+		/// </summary>
+		string? FindNextToReferencingModule(IAssemblyReference name)
+		{
+			if (name is not AssemblyReference { PreferNextToReferencingModule: true, ReferencingModule: { } referrer })
+				return null;
+			// An entry of a package or a single-file bundle carries its path inside the container,
+			// which would be probed relative to the current working directory.
+			if (!Path.IsPathRooted(referrer.FileName))
+				return null;
+			string? directory = Path.GetDirectoryName(referrer.FileName);
+			return directory == null ? null : SearchDirectory(name, directory);
+		}
+#endif
 
 		DotNetCorePathFinder InitDotNetCorePathFinder()
 		{
@@ -328,6 +444,7 @@ namespace ICSharpCode.Decompiler.Metadata
 				dotNetCorePathFinder = new DotNetCorePathFinder(targetFrameworkIdentifier, targetFrameworkVersion, runtimePack);
 			else
 				dotNetCorePathFinder = new DotNetCorePathFinder(mainAssemblyFileName, targetFramework, runtimePack, targetFrameworkIdentifier, targetFrameworkVersion);
+			dotNetCorePathFinder.Owner = this;
 			foreach (var directory in directories)
 			{
 				dotNetCorePathFinder.AddSearchDirectory(directory);
@@ -433,28 +550,32 @@ namespace ICSharpCode.Decompiler.Metadata
 			switch (decompilerRuntime)
 			{
 				case DecompilerRuntime.Mono:
-					framework_dir = Path.GetDirectoryName(typeof(object).Module.FullyQualifiedName)!;
+					framework_dir = GetRuntimeDirectory();
 					framework_dirs = new[] { framework_dir, Path.Combine(framework_dir, "Facades") };
 					break;
 				case DecompilerRuntime.NETCoreApp:
-					string windir;
+					string? windir = null;
 					try
 					{
 						windir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
-						if (string.IsNullOrEmpty(windir))
-						{
-							goto default;
-						}
 					}
 					catch (PlatformNotSupportedException)
 					{
-						goto default;
 					}
-					framework_dir = Path.Combine(windir, "Microsoft.NET", "Framework64", "v4.0.30319");
+					if (string.IsNullOrEmpty(windir))
+					{
+						// Hosts without a .NET Framework installation (Linux, macOS): the facades in
+						// the shared framework stand in for the framework directory.
+						framework_dir = GetSharedFrameworkDirectory() ?? GetRuntimeDirectory();
+					}
+					else
+					{
+						framework_dir = Path.Combine(windir, "Microsoft.NET", "Framework64", "v4.0.30319");
+					}
 					framework_dirs = new[] { framework_dir };
 					break;
 				default:
-					framework_dir = Path.GetDirectoryName(typeof(object).Module.FullyQualifiedName)!;
+					framework_dir = GetRuntimeDirectory();
 					framework_dirs = new[] { framework_dir };
 					break;
 			}
@@ -490,11 +611,12 @@ namespace ICSharpCode.Decompiler.Metadata
 			{
 				// Hosts without a .NET Framework installation (e.g. Linux, macOS) have no GAC;
 				// the only system-wide assembly store there is the shared-framework directory
-				// of the runtime executing the decompiler. Search it as the last resort,
-				// regardless of the requested version (the runtime itself rolls forward in the
-				// same way). Without this, e.g. the type-forwards of a netstandard facade
-				// (pointing to a versioned System.Runtime) are unresolvable on such hosts.
-				string runtimeDir = Path.GetDirectoryName(typeof(object).Module.FullyQualifiedName)!;
+				// (the one running the decompiler, or for single-file and Native AOT hosts the
+				// installed one of the same major version). Search it as the last resort, regardless of the
+				// requested version (the runtime itself rolls forward in the same way). Without
+				// this, e.g. the type-forwards of a netstandard facade (pointing to a versioned
+				// System.Runtime) are unresolvable on such hosts.
+				string runtimeDir = GetSharedFrameworkDirectory() ?? GetRuntimeDirectory();
 				assembly = SearchDirectory(name, runtimeDir);
 				if (assembly != null)
 					return assembly;
@@ -525,9 +647,23 @@ namespace ICSharpCode.Decompiler.Metadata
 			return IsZeroOrAllOnes(reference.Version) || reference.IsRetargetable;
 		}
 
+		static readonly string[] assemblyExtensions = { ".dll", ".exe" };
+		static readonly string[] windowsMetadataExtensions = { ".winmd", ".dll" };
+		static readonly char[] invalidAssemblyNameCharacters = { '/', '\\', ':' };
+
+		internal static bool IsSimpleFileName(string name)
+		{
+			return name.IndexOfAny(invalidAssemblyNameCharacters) < 0 && name != "." && name != "..";
+		}
+
 		string? SearchDirectory(IAssemblyReference name, string directory)
 		{
-			var extensions = name.IsWindowsRuntime ? new[] { ".winmd", ".dll" } : new[] { ".dll", ".exe" };
+			// Assembly reference names are identifiers, not paths. Rejecting separators prevents a
+			// malformed reference from escaping the configured search directory during Path.Combine.
+			if (!IsSimpleFileName(name.Name))
+				return null;
+
+			var extensions = name.IsWindowsRuntime ? windowsMetadataExtensions : assemblyExtensions;
 			foreach (var extension in extensions)
 			{
 				string file = Path.Combine(directory, name.Name + extension);
@@ -554,6 +690,59 @@ namespace ICSharpCode.Decompiler.Metadata
 
 		internal static Version ZeroVersion = new Version(0, 0, 0, 0);
 
+		/// <summary>
+		/// The directory of the runtime executing the decompiler (the shared framework on .NET, the
+		/// framework directory on .NET Framework and Mono). Asking the runtime instead of taking the
+		/// directory of the corlib's file keeps this working in single-file and Native AOT apps, where
+		/// the corlib has no file path; there it is the application directory.
+		/// </summary>
+		internal static string GetRuntimeDirectory()
+		{
+			return RuntimeEnvironment.GetRuntimeDirectory().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+		}
+
+		/// <summary>
+		/// The directory whose framework facades (mscorlib, netstandard, System.*) stand in for
+		/// frameworks the host has no installation of. A managed host, framework-dependent or
+		/// self-contained, has them next to its running runtime. Single-file and Native AOT apps run
+		/// from their application directory, which holds no assemblies; for those it is the installed
+		/// dotnet/shared/Microsoft.NETCore.App/&lt;version&gt; directory of the same major version as
+		/// the host's runtime, which is what a framework-dependent build of the same app would run on,
+		/// or the newest installed one when that major is absent. Null when there is neither, in
+		/// which case callers keep probing the runtime directory.
+		/// </summary>
+		internal static string? GetSharedFrameworkDirectory() => sharedFrameworkDirectory.Value;
+
+		static readonly Lazy<string?> sharedFrameworkDirectory = new Lazy<string?>(FindSharedFrameworkDirectory);
+
+		static string? FindSharedFrameworkDirectory()
+		{
+			string runtimeDirectory = GetRuntimeDirectory();
+			if (HasFrameworkFacades(runtimeDirectory))
+				return runtimeDirectory;
+			string? dotnetRoot = DotNetCorePathFinder.FindDotNetExeDirectory();
+			return dotnetRoot == null ? null : FindSharedFramework(dotnetRoot, Environment.Version.Major);
+		}
+
+		internal static bool HasFrameworkFacades(string directory)
+		{
+			return File.Exists(Path.Combine(directory, "mscorlib.dll"));
+		}
+
+		internal static string? FindSharedFramework(string dotnetRoot, int? preferredMajor)
+		{
+			string basePath = Path.Combine(dotnetRoot, "shared", "Microsoft.NETCore.App");
+			if (!Directory.Exists(basePath))
+				return null;
+			var installed = new DirectoryInfo(basePath).GetDirectories()
+				.Select(DotNetCorePathFinder.ConvertToVersion)
+				.Where(v => v.version != null)
+				.OrderByDescending(v => v.version)
+				.ToList();
+			var match = installed.FirstOrDefault(v => v.version.Major == preferredMajor);
+			return (match.directory ?? installed.FirstOrDefault().directory)?.FullName;
+		}
+
 		string? GetCorlib(IAssemblyReference reference)
 		{
 			var version = reference.Version;
@@ -562,7 +751,7 @@ namespace ICSharpCode.Decompiler.Metadata
 			if (decompilerRuntime != DecompilerRuntime.NETCoreApp)
 			{
 				if (corlib.Version == version || IsSpecialVersionOrRetargetable(reference))
-					return typeof(object).Module.FullyQualifiedName;
+					return Path.Combine(GetRuntimeDirectory(), corlib.Name + ".dll");
 			}
 
 			if (reference.PublicKeyToken == null)
@@ -590,6 +779,11 @@ namespace ICSharpCode.Decompiler.Metadata
 			return null;
 		}
 
+		// The corlib lookups below are one step of the chain in ResolveInternal, which goes on with
+		// the GAC, the 4.0 framework directory and the shared framework of the running .NET and
+		// ends in a ResolutionException when throwOnError is set. A version or a host (Linux,
+		// macOS) they have no directory for therefore yields null rather than an exception, so the
+		// remaining steps still get their turn.
 		string? GetMscorlibBasePath(Version version, string? publicKeyToken)
 		{
 			string? GetSubFolderForVersion()
@@ -605,8 +799,6 @@ namespace ICSharpCode.Decompiler.Metadata
 					case 4:
 						return "v4.0.30319";
 					default:
-						if (throwOnError)
-							throw new NotSupportedException("Version not supported: " + version);
 						return null;
 				}
 			}
@@ -642,14 +834,12 @@ namespace ICSharpCode.Decompiler.Metadata
 				}
 			}
 
-			if (throwOnError)
-				throw new NotSupportedException("Version not supported: " + version);
 			return null;
 		}
 
 		string? GetMonoMscorlibBasePath(Version version)
 		{
-			var path = Directory.GetParent(typeof(object).Module.FullyQualifiedName)!.Parent!.FullName;
+			var path = Directory.GetParent(GetRuntimeDirectory())!.FullName;
 			if (version.Major == 1)
 				path = Path.Combine(path, "1.0");
 			else if (version.Major == 2)
@@ -662,11 +852,7 @@ namespace ICSharpCode.Decompiler.Metadata
 			else if (version.Major == 4)
 				path = Path.Combine(path, "4.0");
 			else
-			{
-				if (throwOnError)
-					throw new NotSupportedException("Version not supported: " + version);
 				return null;
-			}
 			return path;
 		}
 
@@ -712,15 +898,18 @@ namespace ICSharpCode.Decompiler.Metadata
 
 		static string GetCurrentMonoGac()
 		{
-			return Path.Combine(
-				Directory.GetParent(
-					Path.GetDirectoryName(typeof(object).Module.FullyQualifiedName)!)!.FullName,
-				"gac");
+			return Path.Combine(Directory.GetParent(GetRuntimeDirectory())!.FullName, "gac");
 		}
 
 		public static string? GetAssemblyInGac(IAssemblyReference reference)
 		{
 			if (reference.PublicKeyToken == null || reference.PublicKeyToken.Length == 0)
+				return null;
+
+			// Callers such as AssemblyReferenceClassifier.IsGacAssembly pass references straight from
+			// metadata. A name with separators would replace or leave the GAC directory during
+			// Path.Combine; a UNC name would make the probe connect to a remote share.
+			if (!IsSimpleFileName(reference.Name))
 				return null;
 
 			if (decompilerRuntime == DecompilerRuntime.Mono)
@@ -742,23 +931,81 @@ namespace ICSharpCode.Decompiler.Metadata
 			return null;
 		}
 
+		static readonly string[] gacFolders = { "GAC_MSIL", "GAC_32", "GAC_64", "GAC" };
+		static readonly string[] gacFolderPrefixes = { string.Empty, "v4.0_" };
+
 		static string? GetAssemblyInNetGac(IAssemblyReference reference)
 		{
-			var gacs = new[] { "GAC_MSIL", "GAC_32", "GAC_64", "GAC" };
-			var prefixes = new[] { string.Empty, "v4.0_" };
-
 			for (int i = 0; i < gac_paths.Count; i++)
 			{
-				for (int j = 0; j < gacs.Length; j++)
+				for (int j = 0; j < gacFolders.Length; j++)
 				{
-					var gac = Path.Combine(gac_paths[i], gacs[j]);
-					var file = GetAssemblyFile(reference, prefixes[i], gac);
+					var gac = Path.Combine(gac_paths[i], gacFolders[j]);
+					var file = GetAssemblyFile(reference, gacFolderPrefixes[i], gac);
 					if (File.Exists(file))
 						return file;
 				}
 			}
 
+			// An exact version match is always preferred, so unification is a separate pass over
+			// the whole GAC rather than a fallback within one folder.
+			for (int i = 0; i < gac_paths.Count; i++)
+			{
+				for (int j = 0; j < gacFolders.Length; j++)
+				{
+					var gac = Path.Combine(gac_paths[i], gacFolders[j]);
+					var file = FindUnifiedAssemblyInGacFolder(reference, gacFolderPrefixes[i], gac);
+					if (file != null)
+						return file;
+				}
+			}
+
 			return null;
+		}
+
+		/// <summary>
+		/// Finds an assembly whose version differs from the requested one, because the runtime
+		/// unifies references to in-box assemblies onto whatever version the installed framework
+		/// carries. The versions genuinely differ: the .NET Framework 4.7.2/4.8 reference
+		/// assemblies of about a hundred assemblies (System.IO.Compression is 4.2.0.0, System.Runtime
+		/// is 4.1.2.0, ...) are higher than the 4.0.0.0 implementations in the GAC, which is the
+		/// only version ever installed there (issue #2080).
+		///
+		/// Unification is approximated by the highest installed version that shares the major
+		/// version and the public key token of the reference. The major version is what separates
+		/// assemblies that share a name but are different products, e.g. Microsoft.Build.Framework
+		/// 4.0.0.0 and 15.x.
+		/// </summary>
+		internal static string? FindUnifiedAssemblyInGacFolder(IAssemblyReference reference, string prefix, string gac)
+		{
+			var requestedVersion = reference.Version;
+			if (requestedVersion == null || reference.PublicKeyToken == null)
+				return null;
+			string assemblyDirectory = Path.Combine(gac, reference.Name);
+			if (!Directory.Exists(assemblyDirectory))
+				return null;
+			// The folder name is "{prefix}{version}_{culture}_{publicKeyToken}"; the culture of a
+			// non-satellite assembly is empty, which leaves the two underscores adjacent.
+			string suffix = "__" + reference.PublicKeyToken.ToHexString(8);
+			string? bestFile = null;
+			Version? bestVersion = null;
+			foreach (var candidate in Directory.EnumerateDirectories(assemblyDirectory, prefix + "*" + suffix))
+			{
+				string folderName = Path.GetFileName(candidate);
+				string versionText = folderName.Substring(prefix.Length, folderName.Length - prefix.Length - suffix.Length);
+				if (!Version.TryParse(versionText, out var version))
+					continue;
+				if (version.Major != requestedVersion.Major)
+					continue;
+				if (bestVersion != null && version <= bestVersion)
+					continue;
+				string file = Path.Combine(candidate, reference.Name + ".dll");
+				if (!File.Exists(file))
+					continue;
+				bestFile = file;
+				bestVersion = version;
+			}
+			return bestFile;
 		}
 
 		static string GetAssemblyFile(IAssemblyReference reference, string prefix, string gac)
@@ -777,10 +1024,9 @@ namespace ICSharpCode.Decompiler.Metadata
 		/// </summary>
 		public static IEnumerable<AssemblyNameReference> EnumerateGac()
 		{
-			var gacs = new[] { "GAC_MSIL", "GAC_32", "GAC_64", "GAC" };
 			foreach (var path in GetGacPaths())
 			{
-				foreach (var gac in gacs)
+				foreach (var gac in gacFolders)
 				{
 					string rootPath = Path.Combine(path, gac);
 					if (!Directory.Exists(rootPath))

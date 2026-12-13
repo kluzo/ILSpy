@@ -29,7 +29,9 @@ using System.Reflection;
 using System.Threading.Tasks;
 
 using ICSharpCode.Decompiler;
+using ICSharpCode.Decompiler.CSharp.ProjectDecompiler;
 using ICSharpCode.Decompiler.Metadata;
+using ICSharpCode.Decompiler.Util;
 using ICSharpCode.ILSpyX.Instrumentation;
 
 namespace ICSharpCode.ILSpyX
@@ -39,6 +41,13 @@ namespace ICSharpCode.ILSpyX
 	/// </summary>
 	public class LoadedPackage
 	{
+		/// <summary>
+		/// The number of folders that are nested one inside the other. The folders an entry
+		/// name has beyond that are merged into a single folder, named by the rest of the path,
+		/// so that an entry name cannot make the folder tree arbitrarily deep.
+		/// </summary>
+		const int MaxFolderDepth = 100;
+
 		public enum PackageKind
 		{
 			Zip,
@@ -64,41 +73,42 @@ namespace ICSharpCode.ILSpyX
 		public LoadedPackage(PackageKind kind, IEnumerable<PackageEntry> entries)
 		{
 			this.Kind = kind;
-			this.Entries = entries.ToArray();
+			// A directory entry, a name that ends in a separator, has no contents to show or to
+			// extract, and the folders are derived from the names of the files.
+			this.Entries = entries.Where(e => !e.Name.EndsWith('/') && !e.Name.EndsWith('\\')).ToArray();
 			var topLevelEntries = new List<PackageEntry>();
-			var folders = new Dictionary<string, PackageFolder>();
+			// Entry names are chosen by whoever built the package. Keying a folder by its parent
+			// and its own name, rather than by its full path, keeps the memory used linear in
+			// the length of the names however deep they nest.
+			var folders = new Dictionary<(PackageFolder Parent, string Name), PackageFolder>();
 			var rootFolder = new PackageFolder(this, null, "");
-			folders.Add("", rootFolder);
+			char[] separators = { '/', '\\' };
 			foreach (var entry in this.Entries)
 			{
-				var (dirname, filename) = SplitName(entry.Name);
-				if (!string.IsNullOrEmpty(filename))
+				string name = entry.Name;
+				int fileNameStart = name.LastIndexOfAny(separators) + 1;
+				if (fileNameStart == name.Length)
+					continue;
+				PackageFolder folder = rootFolder;
+				// A leading separator refers to the root folder, not to a folder without a name.
+				int start = fileNameStart > 0 && Array.IndexOf(separators, name[0]) >= 0 ? 1 : 0;
+				for (int depth = 0; start < fileNameStart; depth++)
 				{
-					GetFolder(dirname).Entries.Add(new FolderEntry(filename, entry));
+					// Past MaxFolderDepth folders, the rest of the path names a single folder.
+					int end = depth < MaxFolderDepth ? name.IndexOfAny(separators, start) : fileNameStart - 1;
+					string folderName = name.Substring(start, end - start);
+					if (!folders.TryGetValue((folder, folderName), out var subFolder))
+					{
+						subFolder = new PackageFolder(this, folder, folderName);
+						folder.Folders.Add(subFolder);
+						folders.Add((folder, folderName), subFolder);
+					}
+					folder = subFolder;
+					start = end + 1;
 				}
+				folder.Entries.Add(new FolderEntry(name.Substring(fileNameStart), entry));
 			}
 			this.RootFolder = rootFolder;
-
-			static (string, string) SplitName(string filename)
-			{
-				int pos = filename.LastIndexOfAny(new char[] { '/', '\\' });
-				if (pos == -1)
-					return ("", filename); // file in root
-				else
-					return (filename.Substring(0, pos), filename.Substring(pos + 1));
-			}
-
-			PackageFolder GetFolder(string name)
-			{
-				if (folders.TryGetValue(name, out var result))
-					return result;
-				var (dirname, basename) = SplitName(name);
-				PackageFolder parent = GetFolder(dirname);
-				result = new PackageFolder(this, parent, basename);
-				parent.Folders.Add(result);
-				folders.Add(name, result);
-				return result;
-			}
 		}
 
 		public static LoadedPackage FromZipFile(string file)
@@ -138,6 +148,18 @@ namespace ICSharpCode.ILSpyX
 			{
 				view?.Dispose();
 			}
+		}
+
+		/// <summary>
+		/// Creates a filesystem name for an entry below the package file, removing path
+		/// segments that could navigate outside the package.
+		/// </summary>
+		public static string GetEntryFileName(string packageFileName, string entryName)
+		{
+			ArgumentNullException.ThrowIfNull(packageFileName);
+			ArgumentNullException.ThrowIfNull(entryName);
+
+			return Path.Combine(packageFileName, PathUtilities.SanitizeRelativePath(entryName));
 		}
 
 		/// <summary>
@@ -239,10 +261,27 @@ namespace ICSharpCode.ILSpyX
 				}
 				else
 				{
+					// entry.Size comes straight from the manifest and is not trusted: it must never
+					// size an allocation, and decompression must not run past it. A size that does
+					// not fit a single in-memory buffer cannot be a real entry either.
+					if (entry.Size < 0 || entry.Size > int.MaxValue)
+					{
+						throw new InvalidDataException($"Corrupted single-file entry '{entry.RelativePath}'. Declared decompressed size '{entry.Size}' is not valid.");
+					}
 					Stream compressedStream = new UnmanagedMemoryStream(view.SafeMemoryMappedViewHandle, entry.Offset, entry.CompressedSize);
 					using var deflateStream = new DeflateStream(compressedStream, CompressionMode.Decompress);
-					Stream decompressedStream = new MemoryStream((int)entry.Size);
-					deflateStream.CopyTo(decompressedStream);
+					// Grows only with the bytes that actually come out of the deflate stream. Reading
+					// one byte past the declared size is enough to prove the entry corrupt, so a
+					// decompression bomb stops there instead of being inflated in full.
+					Stream decompressedStream = new MemoryStream();
+					byte[] buffer = new byte[81920];
+					long remaining = entry.Size + 1;
+					int read;
+					while (remaining > 0 && (read = deflateStream.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining))) > 0)
+					{
+						decompressedStream.Write(buffer, 0, read);
+						remaining -= read;
+					}
 					if (decompressedStream.Length != entry.Size)
 					{
 						throw new InvalidDataException($"Corrupted single-file entry '{entry.RelativePath}'. Declared decompressed size '{entry.Size}' is not the same as actual decompressed size '{decompressedStream.Length}'.");
@@ -282,8 +321,12 @@ namespace ICSharpCode.ILSpyX
 
 	public sealed class PackageFolder : IAssemblyResolver
 	{
+		/// <inheritdoc/>
+		public IDisposable? BeginSnapshot() => null;
+
 		/// <summary>
-		/// Gets the short name of the folder.
+		/// Gets the short name of the folder. For folders merged into one because they are
+		/// nested too deep, this is the rest of their path and contains separators.
 		/// </summary>
 		public string Name { get; }
 
@@ -349,35 +392,77 @@ namespace ICSharpCode.ILSpyX
 			return Task.FromResult<MetadataFile?>(null);
 		}
 
-		readonly Dictionary<string, LoadedAssembly?> assemblies = new Dictionary<string, LoadedAssembly?>(StringComparer.OrdinalIgnoreCase);
+		// Keyed by entry name, ordinal: an assembly-reference lookup is case-insensitive, but two
+		// entries whose names differ only in case are two distinct files (archive entry names are
+		// case-sensitive) and must not share one LoadedAssembly.
+		readonly Dictionary<string, LoadedAssembly> assemblies = new Dictionary<string, LoadedAssembly>(StringComparer.Ordinal);
 
 		public LoadedAssembly? ResolveFileName(string name)
 		{
+			var entry = Entries.FirstOrDefault(e => string.Equals(name, e.Name, StringComparison.Ordinal))
+				?? Entries.FirstOrDefault(e => string.Equals(name, e.Name, StringComparison.OrdinalIgnoreCase));
+			return entry == null ? null : ResolveEntry(entry);
+		}
+
+		/// <summary>
+		/// The <see cref="LoadedAssembly"/> for one of this folder's entries, created on first use.
+		/// Creating it starts reading the entry out of the package, so call this only for entries
+		/// that are about to be inspected.
+		/// </summary>
+		public LoadedAssembly? ResolveEntry(PackageEntry entry)
+		{
+			ArgumentNullException.ThrowIfNull(entry);
 			if (package.LoadedAssembly == null)
 				return null;
 			lock (assemblies)
 			{
-				if (assemblies.TryGetValue(name, out var asm))
+				if (assemblies.TryGetValue(entry.Name, out var asm))
 					return asm;
-				var entry = Entries.FirstOrDefault(e => string.Equals(name, e.Name, StringComparison.OrdinalIgnoreCase));
-				if (entry != null)
-				{
-					asm = new LoadedAssembly(
-						package.LoadedAssembly, entry.Name,
-						fileLoaders: package.LoadedAssembly.AssemblyList.LoaderRegistry,
-						assemblyResolver: this,
-						stream: Task.Run(entry.TryOpenStream),
-						applyWinRTProjections: package.LoadedAssembly.AssemblyList.ApplyWinRTProjections,
-						useDebugSymbols: package.LoadedAssembly.AssemblyList.UseDebugSymbols
-					);
-				}
-				else
-				{
-					asm = null;
-				}
-				assemblies.Add(name, asm);
+				// FullName is the package-relative path ("lib/net10.0/Foo.dll"), which is what makes
+				// the copies of one assembly in a multi-target package tellable apart wherever the
+				// file name is surfaced. ShortName/Text stay the bare file name either way.
+				asm = new LoadedAssembly(
+					package.LoadedAssembly, LoadedPackage.GetEntryFileName(package.LoadedAssembly.FileName, entry.FullName),
+					fileLoaders: package.LoadedAssembly.AssemblyList.LoaderRegistry,
+					assemblyResolver: this,
+					packageFolder: this,
+					packageEntry: entry,
+					stream: Task.Run(entry.TryOpenStream),
+					applyWinRTProjections: package.LoadedAssembly.AssemblyList.ApplyWinRTProjections,
+					useDebugSymbols: package.LoadedAssembly.AssemblyList.UseDebugSymbols
+				);
+				assemblies.Add(entry.Name, asm);
 				return asm;
 			}
+		}
+
+		/// <summary>
+		/// Whether this folder has already resolved <paramref name="assembly"/> from one of its
+		/// entries. Consults the resolution cache only -- nothing is loaded or extracted.
+		/// </summary>
+		public bool HasResolved(LoadedAssembly assembly)
+		{
+			lock (assemblies)
+			{
+				return assemblies.ContainsValue(assembly);
+			}
+		}
+
+		/// <summary>
+		/// Finds an associated file (e.g., XMLDoc or PDB) in this folder for an assembly entry.
+		/// The assembly name may be a package-relative path.
+		/// </summary>
+		public PackageEntry? FindAssociatedEntry(string assemblyName, string extension)
+		{
+			if (string.IsNullOrEmpty(assemblyName) || string.IsNullOrEmpty(extension) || extension[0] != '.')
+				return null;
+			string fileName = Path.GetFileName(assemblyName);
+			int dot = fileName.LastIndexOf('.');
+			if (dot <= 0)
+				return null;
+			string associatedFile = string.Concat(fileName.AsSpan(0, dot), extension);
+			return Entries.FirstOrDefault(e => string.Equals(e.Name, associatedFile, StringComparison.Ordinal))
+				?? Entries.FirstOrDefault(e => string.Equals(e.Name, associatedFile, StringComparison.OrdinalIgnoreCase));
 		}
 	}
 }

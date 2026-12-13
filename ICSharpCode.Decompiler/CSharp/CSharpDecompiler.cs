@@ -33,7 +33,6 @@ using ICSharpCode.Decompiler.CSharp.OutputVisitor;
 using ICSharpCode.Decompiler.CSharp.Resolver;
 using ICSharpCode.Decompiler.CSharp.Syntax;
 using ICSharpCode.Decompiler.CSharp.Transforms;
-using ICSharpCode.Decompiler.CSharp.TypeSystem;
 using ICSharpCode.Decompiler.DebugSteps;
 using ICSharpCode.Decompiler.DebugInfo;
 using ICSharpCode.Decompiler.Disassembler;
@@ -45,6 +44,7 @@ using ICSharpCode.Decompiler.Instrumentation;
 using ICSharpCode.Decompiler.Metadata;
 using ICSharpCode.Decompiler.Semantics;
 using ICSharpCode.Decompiler.TypeSystem;
+using ICSharpCode.Decompiler.TypeSystem.Implementation;
 using ICSharpCode.Decompiler.Util;
 
 using SRM = System.Reflection.Metadata;
@@ -165,6 +165,7 @@ namespace ICSharpCode.Decompiler.CSharp
 				},
 				new ProxyCallReplacer(),
 				new FixRemainingIncrements(),
+				new ExpandNestedConditionals(),
 				new CopyPropagation(),
 				new DelegateConstruction(),
 				new LocalFunctionDecompiler(),
@@ -174,6 +175,7 @@ namespace ICSharpCode.Decompiler.CSharp
 				new RemoveRedundantReturn(),
 				new IntroduceDynamicTypeOnLocals(),
 				new IntroduceNativeIntTypeOnLocals(),
+				new IntroduceScopedModifierOnLocals(),
 				new AssignVariableNames(),
 			};
 		}
@@ -210,6 +212,9 @@ namespace ICSharpCode.Decompiler.CSharp
 			transforms.RemoveRange(lastBlockTransform + 1, transforms.Count - (lastBlockTransform + 1));
 			// Use CombineExitsTransform so that "return other != null && ...;" is a single statement even in release builds
 			transforms.Add(new CombineExitsTransform());
+			// Deliberately not the caller's Stepper: this runs speculatively during pattern recognition,
+			// so its steps are noise in a step tree and its numbering would shift with settings the user
+			// never chose.
 			il.RunTransforms(transforms,
 				new ILTransformContext(il, typeSystem, debugInfo: null, settings) {
 					CancellationToken = cancellationToken
@@ -233,12 +238,42 @@ namespace ICSharpCode.Decompiler.CSharp
 		public Stepper Stepper { get; set; } = new Stepper();
 
 		/// <summary>
+		/// Gets or sets whether the pipeline records its steps into <see cref="Stepper"/>, so that one
+		/// step tree spans all of it: the IL transforms of every member, the ILAst-to-C# conversion,
+		/// and the C# AST transforms.
+		/// Off by default, and off means the whole pipeline records nothing: contexts do not get a
+		/// stepper unless this is enabled. Turning it on is what makes the
+		/// steps <i>retained</i>, and each retained step pins the ILAst it captured, including the
+		/// instructions its transform removed. That is affordable for the single type a step view
+		/// displays and not for a whole-module decompile, so only callers that show the steps opt in.
+		/// A step index is only meaningful against a run with the same value: numbering the whole
+		/// pipeline and numbering nothing are not the same scale, so a full run and the step-limited
+		/// re-run that replays one of its indices have to agree on it.
+		/// Has no effect unless <see cref="Stepper.SteppingAvailable"/>.
+		/// </summary>
+		public bool RecordSteps { get; set; }
+
+		/// <summary>
+		/// The <see cref="ILFunction"/> whose IL transforms were halted by <see cref="Stepper.StepLimit"/>,
+		/// or null when no step limit was reached before the C# AST was built. Reset at the start of
+		/// every Decompile* call, like <see cref="Errors"/>.
+		/// A limit reached in the IL phase leaves this member and every member after it without a body,
+		/// so the returned syntax tree is not the interesting output: the caller renders this function
+		/// as an ILAst dump instead. A limit reached in the C# AST phase leaves this null and still
+		/// yields partially transformed C#. A transform that throws where the limit was aimed sets this
+		/// too, so the ILAst the crash left behind can be rendered rather than the error comment.
+		/// </summary>
+		public ILFunction? StepLimitHaltedFunction { get; private set; }
+
+
+		/// <summary>
 		/// Returns all built-in transforms of the C# AST pipeline.
 		/// </summary>
 		public static List<IAstTransform> GetAstTransforms()
 		{
 			return new List<IAstTransform> {
 				new PatternStatementTransform(),
+				new RewriteVisualBasicWithEventsInInitializeComponent(),
 				new ReplaceMethodCallsWithOperators(), // must run before DeclareVariables.EnsureExpressionStatementsAreValid
 				new IntroduceUnsafeModifier(),
 				new AddCheckedBlocks(),
@@ -246,8 +281,7 @@ namespace ICSharpCode.Decompiler.CSharp
 				new TransformFieldAndConstructorInitializers(), // must run after DeclareVariables
 				new PrettifyAssignments(), // must run after DeclareVariables
 				new IntroduceUsingDeclarations(),
-				new IntroduceExtensionMethods(), // must run after IntroduceUsingDeclarations
-				new IntroduceQueryExpressions(), // must run after IntroduceExtensionMethods
+				new IntroduceQueryExpressions(), // needs the extension method syntax CallBuilder writes
 				new CombineQueryExpressions(),
 				new NormalizeBlockStatements(),
 				new FlattenSwitchBlocks(),
@@ -336,7 +370,10 @@ namespace ICSharpCode.Decompiler.CSharp
 		/// </summary>
 		internal static IEnumerable<string> GetErrorCommentLines(Exception error)
 		{
-			yield return "ILSpy could not decompile this. Please report the exception below,";
+			yield return error is DecompilerException decompilerException
+				? $"ILSpy could not decompile this member: {GetErrorHeadline(decompilerException)}"
+				: "ILSpy could not decompile this member.";
+			yield return "Please report the exception below,";
 			yield return "along with the assembly it came from, at " + DecompilationErrorReportUrl;
 			foreach (string line in error.ToString().Split('\n'))
 			{
@@ -473,6 +510,8 @@ namespace ICSharpCode.Decompiler.CSharp
 							return true;
 						if (settings.AnonymousTypes && type.IsAnonymousType(metadata))
 							return true;
+						if (settings.AnonymousMethods && type.IsDelegate(metadata) && name.StartsWith("VB$AnonymousDelegate_", StringComparison.Ordinal))
+							return true;
 						if (settings.Dynamic && type.IsDelegate(metadata) && (name.StartsWith("<>A", StringComparison.Ordinal) || name.StartsWith("<>F", StringComparison.Ordinal)))
 							return true;
 					}
@@ -489,8 +528,16 @@ namespace ICSharpCode.Decompiler.CSharp
 							return true;
 						if (settings.UsePrimaryConstructorSyntaxForNonRecordTypes && IsPrimaryConstructorParameterBackingField(field, metadata))
 							return true;
-						if (settings.AutomaticProperties && module.PropertyAndEventBackingFieldLookup.IsPropertyBackingField(fieldHandle, out var propertyHandle))
+						if ((settings.AutomaticProperties || settings.FieldKeyword)
+							&& module.PropertyAndEventBackingFieldLookup.IsPropertyBackingField(fieldHandle, out var propertyHandle))
 						{
+							if (HasAccessedThroughPropertyAttribute(field, metadata))
+								return false;
+							// GetterOnlyAutomaticProperties exists so output stays compilable on
+							// toolchains that predate C# 6 getter-only auto-properties. Switching it off
+							// is a stronger statement than leaving FieldKeyword at its default, and it
+							// wins: accessors needing the C# 14 field keyword would not compile on such
+							// a toolchain either.
 							if (!settings.GetterOnlyAutomaticProperties)
 							{
 								PropertyAccessors accessors = metadata.GetPropertyDefinition(propertyHandle).GetAccessors();
@@ -529,6 +576,20 @@ namespace ICSharpCode.Decompiler.CSharp
 		{
 			var name = metadata.GetString(field.Name);
 			return name.StartsWith("<", StringComparison.Ordinal) && name.EndsWith(">P", StringComparison.Ordinal);
+		}
+
+		static bool HasAccessedThroughPropertyAttribute(SRM.FieldDefinition field, MetadataReader metadata)
+		{
+			foreach (var attrHandle in field.GetCustomAttributes())
+			{
+				var attrType = metadata.GetCustomAttribute(attrHandle).GetAttributeType(metadata);
+				var fullTypeName = attrType.GetFullTypeName(metadata);
+				if (fullTypeName.ReflectionName == "System.Runtime.CompilerServices.AccessedThroughPropertyAttribute"
+					|| fullTypeName.ReflectionName == "Microsoft.VisualBasic.CompilerServices.AccessedThroughPropertyAttribute"
+					|| fullTypeName.Name == "AccessedThroughPropertyAttribute")
+					return true;
+			}
+			return false;
 		}
 
 		static bool IsAccessorInterfaceImplementationRuntimeHelper(PEFile module, MethodDefinitionHandle handle)
@@ -721,10 +782,10 @@ namespace ICSharpCode.Decompiler.CSharp
 		static bool IsClosureType(SRM.TypeDefinition type, MetadataReader metadata)
 		{
 			var name = metadata.GetString(type.Name);
+			if (name.Contains("DisplayClass") || name.Contains("AnonStorey") || name.Contains("Closure$") || name.Contains("<>c"))
+				return type.Name.IsGeneratedName(metadata) || type.IsCompilerGenerated(metadata);
 			if (!type.Name.IsGeneratedName(metadata) || !type.IsCompilerGenerated(metadata))
 				return false;
-			if (name.Contains("DisplayClass") || name.Contains("AnonStorey") || name.Contains("Closure$"))
-				return true;
 			return type.BaseType.IsKnownType(metadata, KnownTypeCode.Object) && !type.GetInterfaceImplementations().Any();
 		}
 
@@ -835,6 +896,8 @@ namespace ICSharpCode.Decompiler.CSharp
 
 		IDocumentationProvider? CreateDefaultDocumentationProvider()
 		{
+			if (!settings.ShowXmlDocumentation)
+				return null;
 			try
 			{
 				return XmlDocLoader.LoadDocumentation(module.MetadataFile);
@@ -851,6 +914,10 @@ namespace ICSharpCode.Decompiler.CSharp
 			// previous one stop counting - otherwise a reused instance reports them again against
 			// members that decompiled cleanly.
 			errors.Clear();
+			// Same reasoning for the halted function: a stale one would make the caller render the
+			// previous run's ILAst, and the "already halted" guard in DecompileBody would skip every
+			// member from here on.
+			StepLimitHaltedFunction = null;
 			List<INamespace> resolvedNamespaces = new List<INamespace>();
 			foreach (var ns in namespaces)
 			{
@@ -876,20 +943,35 @@ namespace ICSharpCode.Decompiler.CSharp
 
 		void RunTransforms(AstNode rootNode, DecompileRun decompileRun, ITypeResolveContext decompilationContext)
 		{
+			// The IL phase halted at the step limit, so this tree is missing the bodies it was supposed
+			// to transform and the caller renders the halted ILAst instead. Running the AST pipeline over
+			// it would only waste the work and hit the same limit again - and that second hit would
+			// overwrite Stepper.LimitReachedStep with a node from a tree nobody displays, losing the
+			// position the halted step is highlighted at.
+			if (StepLimitHaltedFunction != null)
+				return;
 			var typeSystemAstBuilder = CreateAstBuilder(decompileRun.Settings);
-			var context = new TransformContext(typeSystem, decompileRun, decompilationContext, typeSystemAstBuilder) {
-				Stepper = Stepper
-			};
+			var context = new TransformContext(typeSystem, decompileRun, decompilationContext, typeSystemAstBuilder);
+			// Off means off for the whole pipeline: leaving the AST half recording would give the same
+			// pipeline two numbering bases, and an index recorded under one of them means a different
+			// step under the other. Without this the context does not record steps.
+			if (RecordSteps)
+				context.Stepper = Stepper;
 			// The tree handed to the pipeline must already be well-formed; check it once up front so a
 			// malformed builder output is caught here rather than blamed on the first transform (DEBUG only).
 			rootNode.CheckInvariant();
 			bool traceTransforms = DecompilerEventSource.Log.IsTransformTracingEnabled();
 			try
 			{
+				// The whole type has been converted and nothing has transformed it yet, so this is the
+				// one index whose state is the plain ExpressionBuilder/StatementBuilder output. Without
+				// it that state is only reachable as "before the first AST transform", which names a
+				// transform rather than the thing being shown and sits after every member's group.
+				context.Step("C# AST built from ILAst", rootNode);
 				foreach (var transform in astTransforms)
 				{
 					CancellationToken.ThrowIfCancellationRequested();
-					context.StepStartGroup(transform.GetType().Name);
+					context.StepStartGroup(transform.GetType().Name, rootNode);
 					long traceStart = traceTransforms ? Stopwatch.GetTimestamp() : 0;
 					transform.Run(rootNode, context);
 					if (traceTransforms)
@@ -1837,6 +1919,9 @@ namespace ICSharpCode.Decompiler.CSharp
 					fieldsAndProperties.Concat(typeDef.Events).Concat(typeDef.Methods);
 
 				var allOrderedEntities = typeDef.NestedTypes.Concat<IEntity>(allOrderedMembers).ToArray();
+				var orderedEntitySet = new HashSet<IEntity>(allOrderedEntities);
+				var referencedOnlyEntities = new List<IEntity>();
+				var referencedOnlyEntitySet = new HashSet<IEntity>();
 
 				if (!partialTypes.TryGetValue((TypeDefinitionHandle)typeDef.MetadataToken, out var partialTypeInfo))
 				{
@@ -1878,11 +1963,23 @@ namespace ICSharpCode.Decompiler.CSharp
 						// Member is already decompiled.
 						continue;
 					}
+					if (!orderedEntitySet.Contains(entity)
+						&& entity is IField field
+						&& recordDecompiler?.GetBackingProperty(field) is IProperty property
+						&& entityMap.Contains(property)
+						&& referencedOnlyEntitySet.Add(entity))
+					{
+						referencedOnlyEntities.Add(entity);
+					}
 					DoDecompileMember(entity, recordDecompiler, partialTypeInfo, typeDef.ExtensionInfo);
 				}
 
 				// Add all decompiled members to syntax tree in the correct order.
 				foreach (var member in allOrderedEntities)
+				{
+					typeDecl.Members.AddRange(entityMap[member]);
+				}
+				foreach (var member in referencedOnlyEntities)
 				{
 					typeDecl.Members.AddRange(entityMap[member]);
 				}
@@ -2070,9 +2167,14 @@ namespace ICSharpCode.Decompiler.CSharp
 						var rr = node.GetResolveResult();
 						if (rr is MemberResolveResult mrr
 							&& mrr.Member.DeclaringTypeDefinition == typeDef
-							&& !(mrr.Member is IMethod { IsLocalFunction: true }))
+							&& mrr.Member is not IMethod { IsLocalFunction: true }
+							&& mrr.Member is not IMethod { AccessorOwner: not null })
 						{
-							workList.Enqueue(mrr.Member);
+							// In generic types the reference is to a member specialized by the type's
+							// own type parameters, but entityMap and the dequeue dedupe are keyed by
+							// the definition; enqueueing the specialized member would decompile the
+							// member under a key the output pass never looks up.
+							workList.Enqueue(mrr.Member.MemberDefinition);
 						}
 						else if (rr is TypeResolveResult trr
 							&& trr.Type.GetDefinition()?.DeclaringTypeDefinition == typeDef)
@@ -2125,6 +2227,9 @@ namespace ICSharpCode.Decompiler.CSharp
 
 		EnumValueDisplayMode DetectBestEnumValueDisplayMode(ITypeDefinition typeDef, MetadataFile module)
 		{
+			if (typeDef.EnumUnderlyingType.IsKnownType(KnownTypeCode.Single)
+				|| typeDef.EnumUnderlyingType.IsKnownType(KnownTypeCode.Double))
+				return EnumValueDisplayMode.All;
 			if (typeDef.HasAttribute(KnownAttribute.Flags))
 				return EnumValueDisplayMode.AllHex;
 			bool first = true;
@@ -2204,6 +2309,7 @@ namespace ICSharpCode.Decompiler.CSharp
 					// without this the decompiled program does not compile (CS5001).
 					methodDecl.Name = "Main";
 				}
+				FixPrivateVirtualMemberModifiers(methodDecl, method);
 				FixParameterNames(methodDecl);
 				var methodDefinition = metadata.GetMethodDefinition((MethodDefinitionHandle)method.MetadataToken);
 				if (!settings.LocalFunctions && LocalFunctionDecompiler.LocalFunctionNeedsAccessibilityChange(method.ParentModule!.MetadataFile, (MethodDefinitionHandle)method.MetadataToken))
@@ -2288,8 +2394,53 @@ namespace ICSharpCode.Decompiler.CSharp
 			return method.ReturnType.Kind == TypeKind.Void && method.Name == "InitializeComponent" && method.DeclaringTypeDefinition!.GetNonInterfaceBaseTypes().Any(t => t.FullName == "System.Windows.Forms.Control");
 		}
 
+		/// <summary>
+		/// The outermost <see cref="ILFunction"/> holding the instruction the halted step was recorded
+		/// on, or null when the step named no instruction (a group opener) or the instruction hangs off
+		/// no function at all.
+		/// </summary>
+		/// <summary>
+		/// The function a halt belongs to, taken from the stepper rather than reconstructed. The step
+		/// the limit stopped on is the first choice; on a member's opening group step that step belongs
+		/// to the next member, so the last step actually recorded - the previous member's - is the
+		/// state the halt is showing. Following the instruction to its outermost function also covers
+		/// a step recorded in a helper the pipeline has not attached yet.
+		/// </summary>
+		ILFunction? HaltedStepFunction()
+		{
+			return FunctionOf(Stepper.LimitReachedStep) ?? FunctionOf(Stepper.LastStep);
+
+			static ILFunction? FunctionOf(Stepper.Node? step)
+				=> (step?.Position as ILInstruction)?.Ancestors.OfType<ILFunction>().LastOrDefault();
+		}
+
+		/// <summary>
+		/// The IL transforms a member's body runs through. Decompiling definitions only stops after
+		/// yield and async detection: the transforms past it exist to shape a body nobody is going to
+		/// print, and only IsAsync/IsIterator have to be right on the ILFunction.
+		/// </summary>
+		IEnumerable<IILTransform> SelectILTransforms(bool decompileMemberBodies)
+		{
+			foreach (var transform in ilTransforms)
+			{
+				yield return transform;
+				if (!decompileMemberBodies && transform is AsyncAwaitDecompiler)
+					yield break;
+			}
+		}
+
 		void DecompileBody(IMethod method, EntityDeclaration entityDecl, DecompileRun decompileRun, ITypeResolveContext decompilationContext, ExtensionInfo? extensionInfo)
 		{
+			// An earlier member's IL phase already hit the step limit, so the pipeline is stopped for
+			// good: reading IL for every remaining member only to throw on its first step is wasted work.
+			if (StepLimitHaltedFunction != null)
+				return;
+			// Declared out here so the StepLimitReachedException handler below can report the function
+			// its transforms were halted in.
+			ILFunction? function = null;
+			// Only the groups this member opens may be closed when an exception unwinds out of it: a
+			// caller that wrapped this call in a group of its own still owns that group afterwards.
+			int groupDepth = Stepper.GroupDepth;
 			try
 			{
 				var ilReader = new ILReader(typeSystem.MainModule) {
@@ -2321,14 +2472,15 @@ namespace ICSharpCode.Decompiler.CSharp
 					entityDecl.AddChild(body, Slots.Body);
 					return;
 				}
-				var function = ilReader.ReadIL((MethodDefinitionHandle)method.MetadataToken, methodBody, cancellationToken: CancellationToken);
-				function.CheckInvariant(ILPhase.Normal);
+				function = ilReader.ReadIL((MethodDefinitionHandle)method.MetadataToken, methodBody, cancellationToken: CancellationToken);
+				function.CheckInvariant(ILPhase.Normal, typeSystem);
 
 				AddAnnotationsToDeclaration(method, entityDecl, function, parameterOffset);
 
-				var localSettings = settings.Clone();
+				var localSettings = settings;
 				if (IsWindowsFormsInitializeComponentMethod(method))
 				{
+					localSettings = settings.Clone();
 					localSettings.UseImplicitMethodGroupConversion = false;
 					localSettings.UsingDeclarations = false;
 					localSettings.AlwaysCastTargetsOfExplicitInterfaceImplementationCalls = true;
@@ -2340,17 +2492,14 @@ namespace ICSharpCode.Decompiler.CSharp
 					CancellationToken = CancellationToken,
 					DecompileRun = decompileRun
 				};
-				foreach (var transform in ilTransforms)
-				{
-					CancellationToken.ThrowIfCancellationRequested();
-					transform.Run(function, context);
-					function.CheckInvariant(ILPhase.Normal);
-					// When decompiling definitions only, we can cancel decompilation of all steps
-					// after yield and async detection, because only those are needed to properly set
-					// IsAsync/IsIterator flags on ILFunction.
-					if (!localSettings.DecompileMemberBodies && transform is AsyncAwaitDecompiler)
-						break;
-				}
+				if (RecordSteps)
+					context.Stepper = Stepper;
+				// Deliberately unanchored: a member's opening step is where the *previous* member's
+				// state ends, so giving it this member's function would attribute a halt on the
+				// boundary to the member the pipeline is only about to start.
+				context.StepStartGroup(method.FullName);
+				function.RunTransforms(SelectILTransforms(localSettings.DecompileMemberBodies), context);
+
 
 				// Generate C# AST only if bodies should be displayed.
 				if (localSettings.DecompileMemberBodies)
@@ -2364,6 +2513,10 @@ namespace ICSharpCode.Decompiler.CSharp
 						decompileRun,
 						CancellationToken
 					);
+					// The seam between the two halves of the pipeline. Besides marking where the IL steps
+					// end and the C# AST steps begin, it is the only handle on the fully transformed
+					// ILAst: every IL step shows the state before some transform, never after the last.
+					context.Step("Convert ILAst to C#", function.Body);
 					body = statementBuilder.ConvertAsBlock(function.Body);
 
 					var warningAnchor = body.Statements.FirstOrDefault();
@@ -2380,14 +2533,43 @@ namespace ICSharpCode.Decompiler.CSharp
 					entityDecl.AddChild(body, Slots.Body);
 				}
 
+				context.StepEndGroup(keepIfEmpty: true);
+
 				CleanUpMethodDeclaration(entityDecl, body, function, localSettings.DecompileMemberBodies);
+			}
+			catch (StepLimitReachedException)
+			{
+				// A step limit reached in the IL phase stops the pipeline for good: this member and every
+				// member after it stay body-less, and the caller renders StepLimitHaltedFunction as ILAst
+				// rather than the C# it would otherwise print. This clause has to stay above the general
+				// handler below, which would turn the halt into an error comment and report the member as
+				// a decompilation failure.
+				// A halt on this member's opening group step is the state right after the previous member
+				// finished - the index the pane replays for "show state after" its last step - so that is
+				// the function to render, not the untouched IL of the member the exception unwound from.
+				// A step recorded on a helper function the pipeline has not attached yet (a proxy body, a
+				// nested function on its way into place) belongs to that function's own tree, which the
+				// member's function does not contain - so follow the halted step's instruction to the
+				// function that actually holds it.
+				StepLimitHaltedFunction = HaltedStepFunction() ?? function;
+				Stepper.EndOpenGroups(groupDepth);
 			}
 			catch (Exception innerException) when (!(innerException is OperationCanceledException))
 			{
 				// One method the decompiler cannot handle must not cost the user the type or, when
 				// exporting a project, the assembly around it: keep the signature, put the error in
 				// front of it, and let the remaining members decompile.
-				errors.Add(innerException as DecompilerException ?? new DecompilerException(module, method, innerException));
+				var decompilationError = innerException as DecompilerException ?? new DecompilerException(module, method, innerException);
+				errors.Add(decompilationError);
+				// The unwind left this member's step groups open; close them so the members after it are
+				// recorded as its siblings instead of disappearing into the group that failed.
+				Stepper.EndOpenGroups(groupDepth);
+				// A replay aiming at the state after the crashed group stops exactly here: the transform
+				// throws before any step can reach the limit, so without this the halt would be attributed
+				// to the next member and the half-transformed ILAst the crash left behind - the one thing
+				// worth looking at when debugging a throwing transform - would be unreachable.
+				if (RecordSteps && function != null && Stepper.CurrentStep == Stepper.StepLimit)
+					StepLimitHaltedFunction = function;
 				entityDecl.GetChild(Slots.Body)?.Remove();
 				if (settings.DecompileMemberBodies)
 				{
@@ -2395,7 +2577,7 @@ namespace ICSharpCode.Decompiler.CSharp
 					// code does - and the body keeps the member's shape intact.
 					var errorBody = new BlockStatement();
 					var errorStatement = new EmptyStatement();
-					foreach (string line in GetErrorCommentLines(innerException))
+					foreach (string line in GetErrorCommentLines(decompilationError))
 					{
 						errorStatement.AddTrailingTrivia(new Comment(" " + line));
 					}
@@ -2405,7 +2587,7 @@ namespace ICSharpCode.Decompiler.CSharp
 				else
 				{
 					// Definitions-only output has no body to put the error in.
-					foreach (string line in GetErrorCommentLines(innerException))
+					foreach (string line in GetErrorCommentLines(decompilationError))
 					{
 						entityDecl.AddLeadingTrivia(new Comment(" " + line));
 					}
@@ -2471,7 +2653,7 @@ namespace ICSharpCode.Decompiler.CSharp
 				foreach (var attr in section.Attributes)
 				{
 					var symbol = attr.Type.GetSymbol();
-					if (symbol is ITypeDefinition td && td.FullTypeName == attributeType.GetTypeName())
+					if (symbol is ITypeDefinitionOrUnknown td && td.FullTypeName == attributeType.GetTypeName())
 					{
 						attr.Remove();
 						found = true;
@@ -2623,7 +2805,13 @@ namespace ICSharpCode.Decompiler.CSharp
 					try
 					{
 						var initVal = fieldDefinition.GetInitialValue(module.MetadataFile, TypeSystem);
-						message = string.Format(" Not supported: data({0}) ", BitConverter.ToString(initVal.ReadBytes(initVal.RemainingBytes)).Replace('-', ' '));
+						// Multiple fields may map to the same data, so keep this comment bounded per field.
+						const int maxBytesShown = 256;
+						int length = initVal.RemainingBytes;
+						string data = BitConverter.ToString(initVal.ReadBytes(Math.Min(length, maxBytesShown))).Replace('-', ' ');
+						if (length > maxBytesShown)
+							data += $" ... {length} bytes in total";
+						message = string.Format(" Not supported: data({0}) ", data);
 					}
 					catch (BadImageFormatException ex)
 					{
@@ -2708,6 +2896,7 @@ namespace ICSharpCode.Decompiler.CSharp
 					int lastDot = property.Name.LastIndexOf('.');
 					propertyDecl.Name = property.Name.Substring(lastDot + 1);
 				}
+				FixPrivateVirtualMemberModifiers(propertyDecl, property);
 				FixParameterNames(propertyDecl);
 				Accessor? getter, setter;
 				if (propertyDecl is PropertyDeclaration)
@@ -2789,6 +2978,7 @@ namespace ICSharpCode.Decompiler.CSharp
 				{
 					eventDecl.Name = ev.Name.Substring(lastDot + 1);
 				}
+				FixPrivateVirtualMemberModifiers(eventDecl, ev);
 				if (isAutomaticEvent)
 				{
 					AutoEventDecompiler.AddFieldLikeEventAttributes((EventDeclaration)eventDecl, typeSystemAstBuilder, ev, backingField!);
@@ -2823,6 +3013,16 @@ namespace ICSharpCode.Decompiler.CSharp
 			{
 				DecompilerEventSource.Log.DecompileMemberStop(ev, DecompiledMemberKind.Event);
 			}
+		}
+
+		static void FixPrivateVirtualMemberModifiers(EntityDeclaration declaration, IMember member)
+		{
+			if (member.Accessibility != Accessibility.Private || member.DeclaringType.Kind == TypeKind.Interface)
+				return;
+			if (!member.IsVirtual && !member.IsAbstract && !member.IsOverride)
+				return;
+			declaration.Modifiers &= ~Modifiers.Private;
+			declaration.Modifiers |= Modifiers.Protected;
 		}
 
 		#region Sequence Points

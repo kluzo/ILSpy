@@ -83,7 +83,12 @@ namespace ICSharpCode.ILSpy.Views
 			DetachModel();
 			attachedModel = model;
 			if (model != null)
+			{
 				model.SelectionRevealRequested += OnSelectionRevealRequested;
+				// The view is in the tree exactly while the pane is open, which is the only time the
+				// recorded IL steps are worth their memory.
+				model.SetRecordingEnabled(true);
+			}
 		}
 
 		void DetachModel()
@@ -91,6 +96,7 @@ namespace ICSharpCode.ILSpy.Views
 			if (attachedModel != null)
 			{
 				attachedModel.SelectionRevealRequested -= OnSelectionRevealRequested;
+				attachedModel.SetRecordingEnabled(false);
 				attachedModel = null;
 			}
 		}
@@ -130,6 +136,15 @@ namespace ICSharpCode.ILSpy.Views
 
 		void OnTreeDoubleTapped(object? sender, TappedEventArgs e)
 			=> (DataContext as DebugStepsPaneModel)?.ShowStateAfterCommand.Execute(null);
+
+		void OnILAstToggleClicked(object? sender, RoutedEventArgs e)
+			=> (DataContext as DebugStepsPaneModel)?.DisplayMode = DebugStepsDisplayMode.ILAst;
+
+		void OnCSharpToggleClicked(object? sender, RoutedEventArgs e)
+			=> (DataContext as DebugStepsPaneModel)?.DisplayMode = DebugStepsDisplayMode.CSharp;
+
+		void OnBothToggleClicked(object? sender, RoutedEventArgs e)
+			=> (DataContext as DebugStepsPaneModel)?.DisplayMode = DebugStepsDisplayMode.Both;
 
 		void OnTreeKeyDown(object? sender, KeyEventArgs e)
 		{

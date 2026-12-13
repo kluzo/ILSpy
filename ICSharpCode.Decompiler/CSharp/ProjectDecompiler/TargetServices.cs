@@ -22,6 +22,7 @@ using System.Linq;
 using System.Reflection.PortableExecutable;
 
 using ICSharpCode.Decompiler.Metadata;
+using ICSharpCode.Decompiler.TypeSystem;
 
 namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 {
@@ -73,7 +74,9 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 			if (!string.IsNullOrEmpty(targetFramework))
 			{
 				string[] frameworkParts = targetFramework.Split(',');
-				targetFrameworkIdentifier = frameworkParts.FirstOrDefault(a => !a.StartsWith(VersionToken, StringComparison.OrdinalIgnoreCase) && !a.StartsWith(ProfileToken, StringComparison.OrdinalIgnoreCase));
+				string frameworkIdentifier = frameworkParts.FirstOrDefault(a => !a.StartsWith(VersionToken, StringComparison.OrdinalIgnoreCase) && !a.StartsWith(ProfileToken, StringComparison.OrdinalIgnoreCase));
+				if (IsSafeFrameworkName(frameworkIdentifier))
+					targetFrameworkIdentifier = frameworkIdentifier;
 				string frameworkVersion = frameworkParts.FirstOrDefault(a => a.StartsWith(VersionToken, StringComparison.OrdinalIgnoreCase));
 
 				if (frameworkVersion != null && Version.TryParse(frameworkVersion.Substring(VersionToken.Length).Replace("v", ""), out var version))
@@ -85,10 +88,71 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 
 				string frameworkProfile = frameworkParts.FirstOrDefault(a => a.StartsWith(ProfileToken, StringComparison.OrdinalIgnoreCase));
 				if (frameworkProfile != null)
-					targetFrameworkProfile = frameworkProfile.Substring(ProfileToken.Length);
+				{
+					string profile = frameworkProfile.Substring(ProfileToken.Length);
+					if (IsSafeFrameworkName(profile))
+						targetFrameworkProfile = profile;
+				}
 			}
 
 			return new TargetFramework(targetFrameworkIdentifier, versionNumber, targetFrameworkProfile);
+		}
+
+		internal static bool IsSafeFrameworkName(string value)
+		{
+			return !string.IsNullOrEmpty(value) && value.All(c => char.IsLetterOrDigit(c) || c is '.' or '-' or '_');
+		}
+
+		/// <summary>
+		/// Gets the OS platform the specified <paramref name="module"/> was built for, as recorded by
+		/// <c>[assembly: TargetPlatform(...)]</c>, e.g. "Windows7.0". Null if the assembly names no platform.
+		/// </summary>
+		public static string DetectTargetPlatform(MetadataFile module)
+		{
+			return GetAssemblyAttributeArgument(module, "System.Runtime.Versioning.TargetPlatformAttribute");
+		}
+
+		/// <summary>
+		/// Gets the lowest OS platform version the specified <paramref name="module"/> supports, as recorded
+		/// by <c>[assembly: SupportedOSPlatform(...)]</c>, e.g. "Windows10.0.17763.0". Null if the assembly
+		/// declares no minimum.
+		/// </summary>
+		public static string DetectSupportedOSPlatform(MetadataFile module)
+		{
+			return GetAssemblyAttributeArgument(module, "System.Runtime.Versioning.SupportedOSPlatformAttribute");
+		}
+
+		/// <summary>
+		/// Reads the single string argument of an assembly-level attribute of the given type.
+		/// </summary>
+		static string GetAssemblyAttributeArgument(MetadataFile module, string attributeTypeName)
+		{
+			if (module is null)
+			{
+				throw new ArgumentNullException(nameof(module));
+			}
+
+			var metadata = module.Metadata;
+			foreach (var handle in metadata.GetCustomAttributes(System.Reflection.Metadata.Handle.AssemblyDefinition))
+			{
+				try
+				{
+					var attribute = metadata.GetCustomAttribute(handle);
+					if (attribute.GetAttributeType(metadata).GetFullTypeName(metadata).ToString() != attributeTypeName)
+						continue;
+					var blobReader = metadata.GetBlobReader(attribute.Value);
+					if (blobReader.ReadUInt16() == 0x0001)
+					{
+						return blobReader.ReadSerializedString();
+					}
+				}
+				catch (BadImageFormatException)
+				{
+					// ignore malformed attributes
+				}
+			}
+
+			return null;
 		}
 
 		/// <summary>
@@ -221,12 +285,14 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 		public static TargetFramework DetectTargetFrameworkNET20(MetadataFile module, IAssemblyResolver assemblyResolver, TargetFramework targetFramework)
 		{
 			var resolvedAssemblies = new HashSet<string>();
+			var visitedFiles = new HashSet<MetadataFile> { module };
 			int version = 200;
-			GetFrameworkVersionNET20(module, assemblyResolver, resolvedAssemblies, ref version);
+			GetFrameworkVersionNET20(module, assemblyResolver, resolvedAssemblies, visitedFiles, ref version);
 			return new TargetFramework(targetFramework.Identifier, version, targetFramework.Profile);
 		}
 
-		static void GetFrameworkVersionNET20(MetadataFile module, IAssemblyResolver assemblyResolver, HashSet<string> resolvedAssemblies, ref int version)
+		static void GetFrameworkVersionNET20(MetadataFile module, IAssemblyResolver assemblyResolver,
+			HashSet<string> resolvedAssemblies, HashSet<MetadataFile> visitedFiles, ref int version)
 		{
 			foreach (var r in module.Metadata.AssemblyReferences)
 			{
@@ -254,10 +320,10 @@ namespace ICSharpCode.Decompiler.CSharp.ProjectDecompiler
 				{
 					resolvedReference = null;
 				}
-				if (resolvedReference == null)
+				if (resolvedReference == null || !visitedFiles.Add(resolvedReference))
 					continue;
 				resolvedAssemblies.Add(resolvedReference.FullName);
-				GetFrameworkVersionNET20(resolvedReference, assemblyResolver, resolvedAssemblies, ref version);
+				GetFrameworkVersionNET20(resolvedReference, assemblyResolver, resolvedAssemblies, visitedFiles, ref version);
 				if (version == 350)
 					return;
 			}

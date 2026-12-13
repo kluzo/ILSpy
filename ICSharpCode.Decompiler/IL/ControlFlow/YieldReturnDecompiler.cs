@@ -189,7 +189,7 @@ namespace ICSharpCode.Decompiler.IL.ControlFlow
 			// Note: because this only deletes blocks outright, the 'stateChanges' entries remain valid
 			// (though some may point to now-deleted blocks)
 			newBody.SortBlocks(deleteUnreachableBlocks: true);
-			function.CheckInvariant(ILPhase.Normal);
+			function.CheckInvariant(ILPhase.Normal, context.TypeSystem);
 
 			try
 			{
@@ -1458,7 +1458,7 @@ namespace ICSharpCode.Decompiler.IL.ControlFlow
 					return false;
 				if (!(call.Arguments.Count == 1 && call.Arguments[0].MatchLdThis()))
 					return false;
-				if (!call.Method.Name.StartsWith("<>__Finally"))
+				if (!call.Method.Name.StartsWith("<>__Finally", StringComparison.Ordinal))
 					return false;
 				ITypeDefinition declaringTypeDefinition = call.Method.DeclaringTypeDefinition;
 				if (declaringTypeDefinition.MetadataToken != this.enumeratorType)

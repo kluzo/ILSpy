@@ -26,6 +26,7 @@ using System.Text;
 
 using ICSharpCode.Decompiler.CSharp.Resolver;
 using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.CSharp.Transforms;
 using ICSharpCode.Decompiler.IL;
 using ICSharpCode.Decompiler.IL.Transforms;
 using ICSharpCode.Decompiler.Semantics;
@@ -37,154 +38,170 @@ using ICSharpCode.Decompiler.Util;
 
 namespace ICSharpCode.Decompiler.CSharp
 {
-	struct CallBuilder
+	internal struct ExpectedTargetDetails
 	{
-		struct ExpectedTargetDetails
+		public OpCode CallOpCode;
+		public bool NeedsBoxingConversion;
+	}
+
+	internal struct ArgumentList
+	{
+		public TranslatedExpression[] Arguments;
+		public IParameter[] ExpectedParameters;
+		public string[] ParameterNames;
+		public string[]? ArgumentNames;
+		public int FirstOptionalArgumentIndex;
+		public BitSet IsPrimitiveValue;
+		public IReadOnlyList<int>? ArgumentToParameterMap;
+
+		public bool AddNamesToPrimitiveValues;
+		public bool UseImplicitlyTypedOut;
+		public bool IsExpandedForm;
+		public int Length => Arguments.Length;
+
+		public int GetActualArgumentCount()
 		{
-			public OpCode CallOpCode;
-			public bool NeedsBoxingConversion;
+			if (FirstOptionalArgumentIndex < 0)
+				return Arguments.Length;
+			Debug.Assert(FirstOptionalArgumentIndex <= Arguments.Length);
+			return FirstOptionalArgumentIndex;
 		}
 
-		struct ArgumentList
+		/// <summary>
+		/// The name to write each argument with, indexed like <see cref="Arguments"/>; null where
+		/// every argument is written positionally.
+		/// </summary>
+		public string[]? GetArgumentNames()
 		{
-			public TranslatedExpression[] Arguments;
-			public IParameter[] ExpectedParameters;
-			public string[] ParameterNames;
-			public string[]? ArgumentNames;
-			public int FirstOptionalArgumentIndex;
-			public BitSet IsPrimitiveValue;
-			public IReadOnlyList<int>? ArgumentToParameterMap;
-
-			public bool AddNamesToPrimitiveValues;
-			public bool UseImplicitlyTypedOut;
-			public bool IsExpandedForm;
-			public int Length => Arguments.Length;
-
-			private int GetActualArgumentCount()
+			string[]? argumentNames = ArgumentNames;
+			if (AddNamesToPrimitiveValues && IsPrimitiveValue.Any() && !IsExpandedForm
+					&& !ParameterNames.Any(string.IsNullOrEmpty))
 			{
-				if (FirstOptionalArgumentIndex < 0)
-					return Arguments.Length;
-				return FirstOptionalArgumentIndex;
-			}
-
-			public string[]? GetArgumentNames(int skipCount = 0)
-			{
-				string[]? argumentNames = ArgumentNames;
-				if (AddNamesToPrimitiveValues && IsPrimitiveValue.Any() && !IsExpandedForm
-						&& !ParameterNames.Any(string.IsNullOrEmpty))
-				{
-					Debug.Assert(skipCount == 0);
-					if (argumentNames == null)
-					{
-						argumentNames = new string[Arguments.Length];
-					}
-
-					for (int i = 0; i < Arguments.Length; i++)
-					{
-						if (IsPrimitiveValue[i] && argumentNames[i] == null)
-						{
-							argumentNames[i] = ParameterNames[i];
-						}
-					}
-				}
-
-				return argumentNames;
-			}
-
-			public IList<ResolveResult> GetArgumentResolveResults(int skipCount = 0)
-			{
-				var expectedParameters = ExpectedParameters;
-				var useImplicitlyTypedOut = UseImplicitlyTypedOut;
-
-				return Arguments
-					.SelectWithIndex(GetResolveResult)
-					.Skip(skipCount)
-					.Take(GetActualArgumentCount())
-					.ToArray();
-
-				ResolveResult GetResolveResult(int index, TranslatedExpression expression)
-				{
-					var param = expectedParameters[index];
-					if (useImplicitlyTypedOut && param.ReferenceKind == ReferenceKind.Out && expression.Type is ByReferenceType brt)
-						return new OutVarResolveResult(brt.ElementType);
-					return expression.ResolveResult;
-				}
-			}
-
-			public IList<ResolveResult> GetArgumentResolveResultsDirect(int skipCount = 0)
-			{
-				return Arguments
-					.Skip(skipCount)
-					.Take(GetActualArgumentCount())
-					.Select(a => a.ResolveResult)
-					.ToArray();
-			}
-
-			public IEnumerable<Expression> GetArgumentExpressions(int skipCount = 0)
-			{
-				var argumentNames = GetArgumentNames(skipCount);
-				int argumentCount = GetActualArgumentCount();
-				var useImplicitlyTypedOut = UseImplicitlyTypedOut;
 				if (argumentNames == null)
 				{
-					return Arguments.Skip(skipCount).Take(argumentCount).Select(arg => AddAnnotations(arg.Expression));
-				}
-				else
-				{
-					Debug.Assert(skipCount == 0);
-					return Arguments.Take(argumentCount).Zip(argumentNames.Take(argumentCount),
-						(arg, name) => {
-							if (name == null)
-								return AddAnnotations(arg.Expression);
-							else
-								return new NamedArgumentExpression(name, AddAnnotations(arg.Expression));
-						});
+					argumentNames = new string[Arguments.Length];
 				}
 
-				Expression AddAnnotations(Expression expression)
-				{
-					if (!useImplicitlyTypedOut)
-						return expression;
-					if (expression.GetResolveResult() is ByReferenceResolveResult { ReferenceKind: ReferenceKind.Out } brrr)
-					{
-						expression.AddAnnotation(UseImplicitlyTypedOutAnnotation.Instance);
-					}
-					return expression;
-				}
-			}
-
-			public bool CanInferAnonymousTypePropertyNamesFromArguments()
-			{
 				for (int i = 0; i < Arguments.Length; i++)
 				{
-					string? inferredName;
-					switch (Arguments[i].Expression)
+					if (IsPrimitiveValue[i] && argumentNames[i] == null)
 					{
-						case IdentifierExpression identifier:
-							inferredName = identifier.Identifier;
-							break;
-						case MemberReferenceExpression member:
-							inferredName = member.MemberName;
-							break;
-						default:
-							inferredName = null;
-							break;
-					}
-
-					if (inferredName != ExpectedParameters[i].Name)
-					{
-						return false;
+						argumentNames[i] = ParameterNames[i];
 					}
 				}
-				return true;
 			}
 
-			[Conditional("DEBUG")]
-			public void CheckNoNamedOrOptionalArguments()
+			// The names cover the full parameter list and have to stop where the arguments do.
+			int argumentCount = GetActualArgumentCount();
+			if (argumentNames != null && argumentNames.Length > argumentCount)
 			{
-				Debug.Assert(ArgumentToParameterMap == null && ArgumentNames == null && FirstOptionalArgumentIndex < 0);
+				var writtenNames = new string[argumentCount];
+				Array.Copy(argumentNames, writtenNames, argumentCount);
+				argumentNames = writtenNames;
+			}
+
+			return argumentNames;
+		}
+
+		public IList<ResolveResult> GetArgumentResolveResults(int skipCount = 0)
+		{
+			var expectedParameters = ExpectedParameters;
+			var useImplicitlyTypedOut = UseImplicitlyTypedOut;
+
+			return Arguments
+				.SelectWithIndex(GetResolveResult)
+				.Take(GetActualArgumentCount())
+				.Skip(skipCount)
+				.ToArray();
+
+			ResolveResult GetResolveResult(int index, TranslatedExpression expression)
+			{
+				var param = expectedParameters[index];
+				if (useImplicitlyTypedOut && param.ReferenceKind == ReferenceKind.Out && expression.Type is ByReferenceType brt)
+					return new OutVarResolveResult(brt.ElementType);
+				return expression.ResolveResult;
 			}
 		}
+
+		public IList<ResolveResult> GetArgumentResolveResultsDirect(int skipCount = 0)
+		{
+			return Arguments
+				.Take(GetActualArgumentCount())
+				.Skip(skipCount)
+				.Select(a => a.ResolveResult)
+				.ToArray();
+		}
+
+		public IEnumerable<Expression> GetArgumentExpressions(int skipCount = 0)
+		{
+			var argumentNames = GetArgumentNames();
+			int argumentCount = GetActualArgumentCount();
+			var useImplicitlyTypedOut = UseImplicitlyTypedOut;
+			if (argumentNames == null)
+			{
+				return Arguments.Take(argumentCount).Skip(skipCount).Select(arg => AddAnnotations(arg.Expression));
+			}
+			else
+			{
+				// Zip stops at the shorter sequence, so names that ran short would silently drop
+				// the arguments past their end instead of leaving them unnamed.
+				Debug.Assert(argumentNames.Length == argumentCount);
+				return Arguments.Take(argumentCount).Skip(skipCount).Zip(argumentNames.Skip(skipCount),
+					(arg, name) => {
+						if (name == null)
+							return AddAnnotations(arg.Expression);
+						else
+							return new NamedArgumentExpression(name, AddAnnotations(arg.Expression));
+					});
+			}
+
+			Expression AddAnnotations(Expression expression)
+			{
+				if (!useImplicitlyTypedOut)
+					return expression;
+				if (expression.GetResolveResult() is ByReferenceResolveResult { ReferenceKind: ReferenceKind.Out } brrr)
+				{
+					expression.AddAnnotation(UseImplicitlyTypedOutAnnotation.Instance);
+				}
+				return expression;
+			}
+		}
+
+		public bool CanInferAnonymousTypePropertyNamesFromArguments()
+		{
+			for (int i = 0; i < Arguments.Length; i++)
+			{
+				string? inferredName;
+				switch (Arguments[i].Expression)
+				{
+					case IdentifierExpression identifier:
+						inferredName = identifier.Identifier;
+						break;
+					case MemberReferenceExpression member:
+						inferredName = member.MemberName;
+						break;
+					default:
+						inferredName = null;
+						break;
+				}
+
+				if (inferredName != ExpectedParameters[i].Name)
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		[Conditional("DEBUG")]
+		public void CheckNoNamedOrOptionalArguments()
+		{
+			Debug.Assert(ArgumentToParameterMap == null && ArgumentNames == null && FirstOptionalArgumentIndex < 0);
+		}
+	}
+
+	struct CallBuilder
+	{
 
 		readonly DecompilerSettings settings;
 		readonly ExpressionBuilder expressionBuilder;
@@ -329,6 +346,46 @@ namespace ICSharpCode.Decompiler.CSharp
 				&& method.Parameters[0].Type.IsKnownType(KnownTypeCode.String);
 		}
 
+		/// <summary>
+		/// Matches MemoryExtensions.AsSpan(string), the helper the C# 14 compiler emits for the
+		/// implicit span conversion from string to ReadOnlySpan&lt;char&gt;.
+		/// </summary>
+		internal static bool IsStringToReadOnlySpanCharAsSpan(IMethod method)
+		{
+			return method is { IsStatic: true, Name: "AsSpan", Parameters.Count: 1, TypeArguments.Count: 0 }
+				&& method.DeclaringType.FullName == "System.MemoryExtensions"
+				&& method.ReturnType.IsKnownType(KnownTypeCode.ReadOnlySpanOfT)
+				&& method.ReturnType.TypeArguments[0].IsKnownType(KnownTypeCode.Char)
+				&& method.Parameters[0].Type.IsKnownType(KnownTypeCode.String);
+		}
+
+		/// <summary>
+		/// Matches ReadOnlySpan&lt;To&gt;.CastUp&lt;From&gt;(ReadOnlySpan&lt;From&gt;), the helper the
+		/// C# 14 compiler emits for the covariant implicit span conversion.
+		/// </summary>
+		internal static bool IsReadOnlySpanCastUp(IMethod method)
+		{
+			return method is { IsStatic: true, Name: "CastUp", Parameters.Count: 1, TypeArguments.Count: 1 }
+				&& method.DeclaringType.IsKnownType(KnownTypeCode.ReadOnlySpanOfT)
+				&& method.Parameters[0].Type.IsKnownType(KnownTypeCode.ReadOnlySpanOfT);
+		}
+
+		// Gets whether a call to `method` is equivalent to an implicit span conversion.
+		static bool IsEquivalentToSpanConversion(IMethod method)
+		{
+			if (method.DeclaringType.IsKnownType(KnownTypeCode.SpanOfT)
+				|| method.DeclaringType.IsKnownType(KnownTypeCode.ReadOnlySpanOfT))
+			{
+				if (method.IsOperator
+					&& method.Name == "op_Implicit")
+				{
+					return true;
+				}
+			}
+			return IsStringToReadOnlySpanCharAsSpan(method)
+				|| IsReadOnlySpanCastUp(method);
+		}
+
 		public ExpressionWithResolveResult Build(OpCode callOpCode, IMethod method,
 			IReadOnlyList<ILInstruction> callArguments,
 			IReadOnlyList<int>? argumentToParameterMap = null,
@@ -460,11 +517,14 @@ namespace ICSharpCode.Decompiler.CSharp
 					return result;
 			}
 
-			int allowedParamCount = (method.ReturnType.IsKnownType(KnownTypeCode.Void) ? 1 : 0);
-			if (method.IsAccessor && (method.AccessorOwner.SymbolKind == SymbolKind.Indexer || argumentList.ExpectedParameters.Length == allowedParamCount))
+			if (IsWrittenAsMemberAccess(method))
 			{
-				argumentList.CheckNoNamedOrOptionalArguments();
-				return HandleAccessorCall(expectedTargetDetails, method, target, argumentList.Arguments.ToList(), argumentList.ArgumentNames);
+				// Only an indexer access has an argument list to carry names or leave arguments out of.
+				if (method.AccessorOwner!.SymbolKind != SymbolKind.Indexer)
+				{
+					argumentList.CheckNoNamedOrOptionalArguments();
+				}
+				return HandleAccessorCall(expectedTargetDetails, method, target, argumentList);
 			}
 
 			if (IsDelegateEqualityComparison(method, argumentList.Arguments))
@@ -479,6 +539,21 @@ namespace ICSharpCode.Decompiler.CSharp
 			{
 				argumentList.CheckNoNamedOrOptionalArguments();
 				return HandleImplicitConversion(method, argumentList.Arguments[0]);
+			}
+
+			if (settings.FirstClassSpanTypes && argumentList.Length == 1
+				&& (IsStringToReadOnlySpanCharAsSpan(method) || IsReadOnlySpanCastUp(method)))
+			{
+				// The C# 14 compiler emits these helpers for implicit span conversions; fold the
+				// call back into the conversion. Only safe when the conversion actually applies
+				// to this argument type - otherwise keep the call (e.g. AsSpan on a null literal).
+				var spanConv = CSharpConversions.Get(expressionBuilder.compilation)
+					.ImplicitConversion(argumentList.Arguments[0].Type, method.ReturnType);
+				if (spanConv.IsImplicitSpanConversion)
+				{
+					argumentList.CheckNoNamedOrOptionalArguments();
+					return HandleImplicitConversion(method, argumentList.Arguments[0]);
+				}
 			}
 
 			if (settings.InlineArrays
@@ -520,7 +595,8 @@ namespace ICSharpCode.Decompiler.CSharp
 			if (settings.LiftNullables && method.Name == "GetValueOrDefault"
 				&& method.DeclaringType.IsKnownType(KnownTypeCode.NullableOfT)
 				&& method.DeclaringType.TypeArguments[0].IsKnownType(KnownTypeCode.Boolean)
-				&& argumentList.Length == 0)
+				&& argumentList.Length == 0
+				&& !IntroduceQueryExpressions.IsNullConditional(target))
 			{
 				argumentList.CheckNoNamedOrOptionalArguments();
 				return new BinaryOperatorExpression(
@@ -532,7 +608,7 @@ namespace ICSharpCode.Decompiler.CSharp
 			}
 
 			var transform = GetRequiredTransformationsForCall(expectedTargetDetails, method, ref target,
-				ref argumentList, CallTransformation.All, out IParameterizedMember? foundMethod);
+				ref argumentList, ReferenceTransformation.All, out IParameterizedMember? foundMethod);
 			// GetRequiredTransformationsForCall always assigns foundMethod (the resolved overload or 'method').
 			Debug.Assert(foundMethod != null);
 
@@ -551,15 +627,25 @@ namespace ICSharpCode.Decompiler.CSharp
 			Expression targetExpr;
 			string methodName = method.Name;
 			AstNodeCollection<AstType> typeArgumentList;
-			if ((transform & CallTransformation.NoNamedArgsForPrettiness) != 0)
+			if ((transform & ReferenceTransformation.NoNamedArgsForPrettiness) != 0)
 			{
 				argumentList.AddNamesToPrimitiveValues = false;
 			}
-			if ((transform & CallTransformation.NoOptionalArgumentAllowed) != 0)
+			if ((transform & ReferenceTransformation.NoOptionalArgumentAllowed) != 0)
 			{
 				argumentList.FirstOptionalArgumentIndex = -1;
 			}
-			if ((transform & CallTransformation.RequireTarget) != 0)
+
+			if (TryUseExtensionMethodSyntax(foundMethod, transform, argumentList, out var extensionTarget,
+				out var extensionTargetResolveResult))
+			{
+				return new InvocationExpression(extensionTarget, argumentList.GetArgumentExpressions(skipCount: 1))
+					.WithRR(new CSharpInvocationResolveResult(extensionTargetResolveResult, foundMethod,
+						argumentList.GetArgumentResolveResultsDirect(skipCount: 1),
+						isExtensionMethodInvocation: true, isExpandedForm: argumentList.IsExpandedForm));
+			}
+
+			if ((transform & ReferenceTransformation.RequireTarget) != 0)
 			{
 				targetExpr = new MemberReferenceExpression(target.Expression, methodName);
 				typeArgumentList = ((MemberReferenceExpression)targetExpr).TypeArguments;
@@ -585,7 +671,7 @@ namespace ICSharpCode.Decompiler.CSharp
 				typeArgumentList = ((IdentifierExpression)targetExpr).TypeArguments;
 			}
 
-			if ((transform & CallTransformation.RequireTypeArguments) != 0 && (!settings.AnonymousTypes || !method.TypeArguments.Any(a => a.ContainsAnonymousType())))
+			if ((transform & ReferenceTransformation.RequireTypeArguments) != 0 && (!settings.AnonymousTypes || !method.TypeArguments.Any(a => a.ContainsAnonymousType())))
 				typeArgumentList.AddRange(method.TypeArguments.Select(expressionBuilder.ConvertType));
 			return new InvocationExpression(targetExpr, argumentList.GetArgumentExpressions())
 				.WithRR(new CSharpInvocationResolveResult(target.ResolveResult, foundMethod,
@@ -696,9 +782,14 @@ namespace ICSharpCode.Decompiler.CSharp
 			argumentList.ArgumentNames = null;
 			argumentList.AddNamesToPrimitiveValues = false;
 			argumentList.UseImplicitlyTypedOut = false;
+			// Collection initializer syntax has nowhere to put a target or type arguments, so
+			// casting the arguments is the only way left to pin the Add method down.
 			var transform = GetRequiredTransformationsForCall(expectedTargetDetails, method, ref unused,
-				ref argumentList, CallTransformation.None, out _);
-			Debug.Assert((transform & ~(CallTransformation.NoOptionalArgumentAllowed | CallTransformation.NoNamedArgsForPrettiness)) == 0);
+				ref argumentList,
+				ReferenceTransformation.CastArguments | ReferenceTransformation.NoOptionalArgumentAllowed
+					| ReferenceTransformation.NoNamedArgsForPrettiness,
+				out _);
+			Debug.Assert((transform & ~(ReferenceTransformation.NoOptionalArgumentAllowed | ReferenceTransformation.NoNamedArgsForPrettiness)) == 0);
 
 			// Calls with only one argument do not need an array initializer expression to wrap them.
 			// Any special cases are handled by the caller (i.e., ExpressionBuilder.TranslateObjectAndCollectionInitializer)
@@ -717,7 +808,7 @@ namespace ICSharpCode.Decompiler.CSharp
 				skipCount = 0;
 			}
 
-			if ((transform & CallTransformation.NoOptionalArgumentAllowed) != 0)
+			if ((transform & ReferenceTransformation.NoOptionalArgumentAllowed) != 0)
 				argumentList.FirstOptionalArgumentIndex = -1;
 
 			return new ArrayInitializerExpression(argumentList.GetArgumentExpressions(skipCount))
@@ -737,11 +828,13 @@ namespace ICSharpCode.Decompiler.CSharp
 			callArguments.AddRange(indices);
 			callArguments.Add(value ?? new Nop());
 
-			var argumentList = BuildArgumentList(expectedTargetDetails, target, method, 1, callArguments, null);
+			// An index initializer is an assignment whatever the accessor looks like, even for a
+			// parameterized property, which has no access syntax of its own.
+			var argumentList = BuildArgumentList(expectedTargetDetails, target, method, 1, callArguments, null,
+				writtenAsAssignment: true);
 			var unused = new IdentifierExpression("initializedObject").WithRR(target).WithoutILInstruction();
 
-			var assignment = HandleAccessorCall(expectedTargetDetails, method, unused,
-				argumentList.Arguments.ToList(), argumentList.ArgumentNames);
+			var assignment = HandleAccessorCall(expectedTargetDetails, method, unused, argumentList);
 
 			if (((AssignmentExpression)assignment).Left is IndexerExpression indexer && indexer.Target is not null)
 				indexer.Target.Remove();
@@ -939,7 +1032,8 @@ namespace ICSharpCode.Decompiler.CSharp
 		}
 
 		private ArgumentList BuildArgumentList(ExpectedTargetDetails expectedTargetDetails, ResolveResult? target, IMethod method,
-			int firstParamIndex, IReadOnlyList<ILInstruction> callArguments, IReadOnlyList<int>? argumentToParameterMap)
+			int firstParamIndex, IReadOnlyList<ILInstruction> callArguments, IReadOnlyList<int>? argumentToParameterMap,
+			bool writtenAsAssignment = false)
 		{
 			ArgumentList list = new ArgumentList();
 
@@ -958,6 +1052,11 @@ namespace ICSharpCode.Decompiler.CSharp
 			// >= 0 - the index of the first argument that can be removed, because it is optional
 			// and is the default value of the parameter. 
 			int firstOptionalArgumentIndex = expressionBuilder.settings.OptionalArguments ? -2 : -1;
+			// Only an accessor written as an access or an index initializer takes its assigned
+			// value out of the argument list; one written as a call passes it like any other.
+			bool isSetter = method.ReturnType.IsKnownType(KnownTypeCode.Void)
+				&& (writtenAsAssignment || IsWrittenAsMemberAccess(method));
+			IReadOnlyList<IParameter> namedParameters = GetNamedParameters(method);
 			for (int i = firstParamIndex; i < callArguments.Count; i++)
 			{
 				IParameter parameter;
@@ -969,10 +1068,13 @@ namespace ICSharpCode.Decompiler.CSharp
 						// assign names to that argument and all following arguments:
 						argumentNames = new string[method.Parameters.Count];
 					}
-					parameter = method.Parameters[argumentToParameterMap[i]];
-					if (argumentNames != null && AssignVariableNames.IsValidName(parameter.Name))
+					int parameterIndex = argumentToParameterMap[i];
+					parameter = method.Parameters[parameterIndex];
+					// The assigned value is past the end of the indexer's parameters.
+					if (argumentNames != null && parameterIndex < namedParameters.Count
+						&& AssignVariableNames.IsValidName(namedParameters[parameterIndex].Name))
 					{
-						argumentNames[arguments.Count] = parameter.Name;
+						argumentNames[arguments.Count] = namedParameters[parameterIndex].Name;
 					}
 				}
 				else
@@ -984,17 +1086,24 @@ namespace ICSharpCode.Decompiler.CSharp
 				{
 					isPrimitiveValue.Set(arguments.Count);
 				}
-				if (IsOptionalArgument(parameter, arg))
+				// The assigned value of a setter is not part of the argument list, so it does not
+				// end the run of optional arguments either.
+				if (!(isSetter && i + 1 == callArguments.Count))
 				{
-					if (firstOptionalArgumentIndex == -2)
-						firstOptionalArgumentIndex = i - firstParamIndex;
-				}
-				else
-				{
-					if (firstOptionalArgumentIndex != -1)
+					if (IsOptionalArgument(parameter, arg))
+					{
+						if (firstOptionalArgumentIndex == -2)
+							firstOptionalArgumentIndex = i - firstParamIndex;
+					}
+					else if (firstOptionalArgumentIndex != -1)
+					{
 						firstOptionalArgumentIndex = -2;
+					}
 				}
-				if (expressionBuilder.settings.ExpandParamsArguments && parameter.IsParams && i + 1 == callArguments.Count && argumentToParameterMap == null)
+				// An assignment has no argument list to spread a parameter array over, and C#
+				// cannot declare a property whose value is one.
+				if (expressionBuilder.settings.ExpandParamsArguments && parameter.IsParams && !isSetter
+					&& i + 1 == callArguments.Count && argumentToParameterMap == null)
 				{
 					// Parameter is marked params
 					// If the argument is an array creation, inline all elements into the call and add missing default values.
@@ -1020,10 +1129,28 @@ namespace ICSharpCode.Decompiler.CSharp
 				}
 
 				arg = arg.ConvertTo(parameterType, expressionBuilder, allowImplicitConversion: arg.Type.Kind != TypeKind.Dynamic);
+				if (method.IsOperator)
+				{
+					// Operator calls do not survive as calls: ReplaceMethodCallsWithOperators turns
+					// them into operator or cast syntax, where the operand determines which operator
+					// is resolved, so it must keep its explicit type. Unlike the null literal, which
+					// still narrows the candidate set, the default literal converts to every type:
+					// C# rejects it as the operand of any binary operator except == and != (CS8310).
+					arg = arg.RestoreDefaultLiteralType(expressionBuilder);
+				}
 
 				if (parameter.ReferenceKind != ReferenceKind.None)
 				{
 					arg = ExpressionBuilder.ChangeDirectionExpressionTo(arg, parameter.ReferenceKind, callArguments[i] is AddressOf);
+					// An rvalue bound to an 'in' parameter loses its DirectionExpression above and
+					// is an ordinary value expression: give a span conversion the same chance to
+					// become implicit that by-value arguments get from the ConvertTo call above.
+					if (arg.Expression is not DirectionExpression
+						&& parameter.Type.SkipModifiers() is ByReferenceType brt
+						&& arg.ResolveResult is ConversionResolveResult { Conversion.IsImplicitSpanConversion: true })
+					{
+						arg = arg.ConvertTo(brt.ElementType, expressionBuilder, allowImplicitConversion: true);
+					}
 				}
 
 				arguments.Add(arg);
@@ -1055,13 +1182,12 @@ namespace ICSharpCode.Decompiler.CSharp
 			ref List<TranslatedExpression> arguments)
 		{
 			var expressionBuilder = this.expressionBuilder;
-			if (ExtractArguments(out var elementType, out var expandedParameters, out var expandedArguments))
+			if (ExtractArguments(out var expandedParameters, out var expandedArguments))
 			{
 				expandedParameters.InsertRange(0, expectedParameters);
 				expandedArguments.InsertRange(0, arguments);
-				if (IsUnambiguousCall(expectedTargetDetails, method, targetResolveResult, Empty<IType>.Array,
-					expandedArguments.SelectArray(a => a.ResolveResult), argumentNames: null,
-					firstOptionalArgumentIndex: -1, out _,
+				if (Disambiguator.IsUnambiguousCall(expressionBuilder, expectedTargetDetails, method, targetResolveResult, Empty<IType>.Array,
+					expandedArguments.SelectArray(a => a.ResolveResult), argumentNames: null, out _,
 					out var bestCandidateIsExpandedForm) == OverloadResolutionErrors.None && bestCandidateIsExpandedForm)
 				{
 					expectedParameters = expandedParameters;
@@ -1071,18 +1197,30 @@ namespace ICSharpCode.Decompiler.CSharp
 			}
 			return false;
 
-			bool ExtractArguments([NotNullWhen(true)] out IType? elementType, [NotNullWhen(true)] out List<IParameter>? parameters, [NotNullWhen(true)] out List<TranslatedExpression>? arguments)
+			bool ExtractArguments([NotNullWhen(true)] out List<IParameter>? parameters, [NotNullWhen(true)] out List<TranslatedExpression>? arguments)
 			{
-				elementType = null;
 				parameters = null;
 				arguments = null;
+				// Every expanded argument binds to the element type of the params collection, so
+				// that is the type the parameters standing in for them carry. The argument itself
+				// may be an array of a more derived element type, because the collection is
+				// covariant in it. Unpack it the same way overload resolution does, and give up
+				// where overload resolution would give up on the expanded form as well.
+				IType paramsElementType;
+				if (parameter.Type is ArrayType { Dimensions: 1 } paramsArray)
+					paramsElementType = paramsArray.ElementType;
+				else if (parameter.Type.IsKnownType(KnownTypeCode.ReadOnlySpanOfT)
+					|| parameter.Type.IsKnownType(KnownTypeCode.SpanOfT)
+					|| parameter.Type.IsArrayInterfaceType())
+					paramsElementType = parameter.Type.TypeArguments[0];
+				else
+					return false;
 				switch (paramsArgument.ResolveResult)
 				{
 					case CSharpInvocationResolveResult { Member: IMethod method, Arguments: var args }:
 						// match System.Array.Empty<T>()
-						if (args is [] && method is { IsStatic: true, FullName: "System.Array.Empty", TypeArguments: [var type] })
+						if (args is [] && method is { IsStatic: true, FullName: "System.Array.Empty", TypeArguments: [_] })
 						{
-							elementType = type;
 							arguments = new();
 							parameters = new();
 							return true;
@@ -1097,21 +1235,40 @@ namespace ICSharpCode.Decompiler.CSharp
 							&& declaringType.IsKnownType(KnownTypeCode.ReadOnlySpanOfT)
 							&& paramType.Equals(type2))
 						{
-							elementType = type2;
 							arguments = new() { new TranslatedExpression(oce.Arguments.Single()) };
-							parameters = new() { new DefaultParameter(type2, string.Empty) };
+							parameters = new() { new DefaultParameter(paramsElementType, string.Empty) };
 							return true;
 						}
 						return false;
-					case ArrayCreateResolveResult { Type: ArrayType { ElementType: var type3 }, SizeArguments: [{ ConstantValue: int arrayLength }] }:
-						elementType = type3;
-						arguments = new(((ArrayCreateExpression)paramsArgument.Expression).Initializer?.Elements.Select(e => new TranslatedExpression(e)) ?? []);
+					case ArrayCreateResolveResult { SizeArguments: [{ ConstantValue: int arrayLength }] }:
+						var arrayCreation = (ArrayCreateExpression)paramsArgument.Expression;
+						if (arrayCreation.Initializer == null)
+							return false;
+						arguments = new(arrayCreation.Initializer.Elements.Select(e => new TranslatedExpression(e)));
+						if (TransformArrayInitializers.IsTooSparse(arguments.Count, arrayLength, mustTransform: false))
+							return false;
 						parameters = new List<IParameter>(arrayLength);
 						for (int i = 0; i < arrayLength; i++)
 						{
-							parameters.Add(new DefaultParameter(type3, string.Empty));
+							parameters.Add(new DefaultParameter(paramsElementType, string.Empty));
 							if (arguments.Count <= i)
-								arguments.Add(new TranslatedExpression(expressionBuilder.GetDefaultValueExpression(type3).WithoutILInstruction()));
+								arguments.Add(new TranslatedExpression(expressionBuilder.GetDefaultValueExpression(paramsElementType).WithoutILInstruction()));
+						}
+						return true;
+					case ConversionResolveResult { Conversion.IsImplicitSpanConversion: true, Input: ArrayCreateResolveResult { SizeArguments: [{ ConstantValue: int arrayLength }] } }:
+						var expr = paramsArgument.Expression is CastExpression cast ? cast.Expression : paramsArgument.Expression;
+						var spanArrayCreation = (ArrayCreateExpression)expr;
+						if (spanArrayCreation.Initializer == null)
+							return false;
+						arguments = new(spanArrayCreation.Initializer.Elements.Select(e => new TranslatedExpression(e)));
+						if (TransformArrayInitializers.IsTooSparse(arguments.Count, arrayLength, mustTransform: false))
+							return false;
+						parameters = new List<IParameter>(arrayLength);
+						for (int i = 0; i < arrayLength; i++)
+						{
+							parameters.Add(new DefaultParameter(paramsElementType, string.Empty));
+							if (arguments.Count <= i)
+								arguments.Add(new TranslatedExpression(expressionBuilder.GetDefaultValueExpression(paramsElementType).WithoutILInstruction()));
 						}
 						return true;
 					default:
@@ -1120,7 +1277,7 @@ namespace ICSharpCode.Decompiler.CSharp
 			}
 		}
 
-		bool IsOptionalArgument(IParameter parameter, TranslatedExpression arg)
+		internal static bool IsOptionalArgument(IParameter parameter, TranslatedExpression arg)
 		{
 			if (!parameter.IsOptional)
 				return false;
@@ -1134,378 +1291,156 @@ namespace ICSharpCode.Decompiler.CSharp
 			return object.Equals(parameter.GetConstantValue(), arg.ResolveResult.ConstantValue);
 		}
 
-		[Flags]
-		enum CallTransformation
+		/// <summary>
+		/// Extension method syntax is the shortest spelling of a call to an extension method: the
+		/// first argument becomes the target and the rest stay arguments. It is only available
+		/// when the name resolves back to <paramref name="foundMethod"/> from that target, which a
+		/// competing instance method, another extension method in scope or an inaccessible
+		/// declaring type can all prevent - then the call is written as the static call it is in
+		/// IL and this returns false.
+		/// <paramref name="transform"/> must be the one the call is being written with, because
+		/// whether the type arguments are spelled out decides which overloads the name reaches.
+		/// </summary>
+		private bool TryUseExtensionMethodSyntax(IParameterizedMember foundMethod, ReferenceTransformation transform,
+			ArgumentList argumentList, [NotNullWhen(true)] out MemberReferenceExpression? memberRef,
+			[NotNullWhen(true)] out ResolveResult? targetResolveResult)
 		{
-			None = 0,
-			RequireTarget = 1,
-			RequireTypeArguments = 2,
-			NoOptionalArgumentAllowed = 4,
-			/// <summary>
-			/// Add calls to AsRefReadOnly for in parameters that did not have an explicit DirectionExpression yet.
-			/// </summary>
-			EnforceExplicitIn = 8,
-			NoNamedArgsForPrettiness = 0x10,
-			All = 0x1f,
+			memberRef = null;
+			targetResolveResult = null;
+			// The overload the call resolves to, not the one the IL named: the two can differ in
+			// the type arguments inference substitutes, and the check below compares the candidate
+			// it finds against this one for equality.
+			if (foundMethod is not IMethod method)
+				return false;
+			// IsExtensionMethod is false unless settings.ExtensionMethods asked the type system
+			// for it, so it is the gate for the setting as well.
+			if (!method.IsExtensionMethod || argumentList.Length == 0)
+				return false;
+			// Without using declarations every type is named in full instead. An extension method
+			// has no such spelling: the namespace has to be imported for the name to be found.
+			if (!settings.UsingDeclarations)
+				return false;
+			// The target is the first argument, so it has to be written first and positionally.
+			var argumentNames = argumentList.GetArgumentNames();
+			if (argumentNames?[0] != null)
+				return false;
+			if (argumentList.ArgumentToParameterMap is { } map && map[0] != 0)
+				return false;
+			if (argumentList.FirstOptionalArgumentIndex == 0)
+				return false;
+
+			var firstArgument = argumentList.Arguments[0];
+			bool writeTypeArguments = (transform & ReferenceTransformation.RequireTypeArguments) != 0
+				&& (!settings.AnonymousTypes || !method.TypeArguments.Any(a => a.ContainsAnonymousType()));
+			IType[] typeArguments = writeTypeArguments ? method.TypeArguments.ToArray() : Empty<IType>.Array;
+
+			var directionExpression = firstArgument.Expression as DirectionExpression;
+			ResolveResult target = firstArgument.ResolveResult;
+			if (target is ConstantResolveResult { ConstantValue: null } nullLiteral)
+			{
+				// A null literal has no type of its own; the target type is the one the parameter
+				// gives it, which the cast below then writes out.
+				target = new ConversionResolveResult(method.Parameters[0].Type, nullLiteral,
+					Conversion.NullLiteralConversion);
+			}
+			else if (directionExpression != null)
+			{
+				if (!settings.RefExtensionMethods || directionExpression.FieldDirection == FieldDirection.Out)
+					return false;
+				target = directionExpression.Expression.GetResolveResult();
+			}
+
+			int actualArgumentCount = argumentList.GetActualArgumentCount();
+			string[]? remainingNames = argumentNames?.Take(actualArgumentCount).Skip(1).ToArray();
+			if (remainingNames != null && remainingNames.All(name => name == null))
+				remainingNames = null;
+			if (!resolver.CanTransformToExtensionMethodCall(method, typeArguments, target,
+				argumentList.GetArgumentResolveResults(skipCount: 1).ToArray(), remainingNames))
+			{
+				return false;
+			}
+
+			Expression targetExpression;
+			if (directionExpression != null)
+			{
+				// 'ref x.Ext()' is not a thing: the target carries the reference implicitly.
+				targetExpression = directionExpression.Expression.Detach();
+			}
+			else if (firstArgument.Expression is NullReferenceExpression)
+			{
+				targetExpression = new CastExpression(
+					expressionBuilder.ConvertType(method.Parameters[0].Type), firstArgument.Expression);
+			}
+			else
+			{
+				targetExpression = firstArgument.Expression;
+			}
+			memberRef = new MemberReferenceExpression(targetExpression, method.Name);
+			if (writeTypeArguments)
+			{
+				memberRef.TypeArguments.AddRange(method.TypeArguments.Select(expressionBuilder.ConvertType));
+			}
+			targetResolveResult = target;
+			return true;
 		}
 
-		private CallTransformation GetRequiredTransformationsForCall(ExpectedTargetDetails expectedTargetDetails, IMethod method,
-			ref TranslatedExpression target, ref ArgumentList argumentList, CallTransformation allowedTransforms, out IParameterizedMember? foundMethod)
+		private ReferenceTransformation GetRequiredTransformationsForCall(ExpectedTargetDetails expectedTargetDetails, IMethod method,
+			ref TranslatedExpression target, ref ArgumentList argumentList, ReferenceTransformation allowedTransforms, out IParameterizedMember? foundMethod)
 		{
-			CallTransformation transform = CallTransformation.None;
+			ReferenceTransformation transform = ReferenceTransformation.None;
 
 			// initialize requireTarget flag
 			bool requireTarget;
-			ResolveResult? targetResolveResult;
-			if ((allowedTransforms & CallTransformation.RequireTarget) != 0)
+			if ((allowedTransforms & ReferenceTransformation.RequireTarget) != 0)
 			{
-				if (settings.AlwaysQualifyMemberReferences || expressionBuilder.HidesVariableWithName(method.Name))
+				if (method.IsLocalFunction)
 				{
+					// A local function is never reached through a target.
+					requireTarget = settings.AlwaysQualifyMemberReferences
+						|| expressionBuilder.HidesVariableWithName(method.Name);
+				}
+				else if (method.Name == ".ctor" || method.Name == ".cctor")
+				{
+					// Always use target for base/this-ctor-call, the constructor initializer pattern depends on this
 					requireTarget = true;
 				}
 				else
 				{
-					if (method.IsLocalFunction)
-						requireTarget = false;
-					else if (method.IsStatic)
-						requireTarget = !expressionBuilder.IsCurrentOrContainingType(method.DeclaringTypeDefinition) || method.Name == ".cctor";
-					else if (method.Name == ".ctor")
-						requireTarget = true; // always use target for base/this-ctor-call, the constructor initializer pattern depends on this
-					else if (target.Expression is BaseReferenceExpression)
-						requireTarget = (expectedTargetDetails.CallOpCode != OpCode.CallVirt && method.IsVirtual);
-					else
-						requireTarget = target.Expression is not ThisReferenceExpression;
+					requireTarget = expressionBuilder.RequiresQualifier(method, target,
+						nonVirtualDispatch: expectedTargetDetails.CallOpCode != OpCode.CallVirt);
 				}
-				targetResolveResult = requireTarget ? target.ResolveResult : null;
 			}
 			else
 			{
 				// HACK: this is a special case for collection initializer calls, they do not allow a target to be
 				// emitted, but we still need it for overload resolution.
 				requireTarget = true;
-				targetResolveResult = target.ResolveResult;
 			}
 
-			// initialize requireTypeArguments flag
-			bool requireTypeArguments;
-			IType[] typeArguments;
-			bool appliedRequireTypeArgumentsShortcut = false;
-			if (method.TypeParameters.Count > 0 && (allowedTransforms & CallTransformation.RequireTypeArguments) != 0
-				&& !IsPossibleExtensionMethodCallOnNull(method, argumentList.Arguments))
-			{
-				// The ambiguity resolution below only adds type arguments as last resort measure, however there are
-				// methods, such as Enumerable.OfType<TResult>(IEnumerable input) that always require type arguments,
-				// as those cannot be inferred from the parameters, which leads to bloated expressions full of extra casts
-				// that are no longer required once we add the type arguments.
-				// We lend overload resolution a hand by detecting such cases beforehand and requiring type arguments,
-				// if necessary.
-				if (!CanInferTypeArgumentsFromArguments(method, argumentList, expressionBuilder.typeInference))
-				{
-					if (settings.AnonymousTypes
-						&& method.TypeArguments.Any(a => a.ContainsAnonymousType())
-						&& PinTypesOfNullArguments(argumentList)
-						&& CanInferTypeArgumentsFromArguments(method, argumentList, expressionBuilder.typeInference))
-					{
-						// Anonymous types cannot be written as explicit type arguments; instead the
-						// null arguments were rewritten so that all type arguments are inferable.
-						requireTypeArguments = false;
-						typeArguments = Empty<IType>.Array;
-					}
-					else
-					{
-						requireTypeArguments = true;
-						typeArguments = method.TypeArguments.ToArray();
-						appliedRequireTypeArgumentsShortcut = true;
-					}
-				}
-				else
-				{
-					requireTypeArguments = false;
-					typeArguments = Empty<IType>.Array;
-				}
-			}
-			else
-			{
-				requireTypeArguments = false;
-				typeArguments = Empty<IType>.Array;
-			}
+			var disambiguator = Disambiguator.ForCall(expressionBuilder, method, argumentList, target,
+				requireTarget, expectedTargetDetails, allowedTransforms);
+			// Where even the most explicit spelling stays ambiguous, the call is written as it
+			// stands and annotated with the method it was meant to reach.
+			foundMethod = disambiguator.Resolved ? (IParameterizedMember?)disambiguator.FoundMember : method;
+			target = disambiguator.Target;
+			argumentList = disambiguator.Arguments;
+			requireTarget = disambiguator.RequireTarget;
+			bool requireTypeArguments = disambiguator.RequireTypeArguments;
 
-			bool targetCasted = false;
-			bool argumentsCasted = false;
-			bool originalRequireTarget = requireTarget;
-			bool skipTargetCast = method.Accessibility <= Accessibility.Protected && expressionBuilder.IsBaseTypeOfCurrentType(method.DeclaringTypeDefinition);
-			OverloadResolutionErrors errors;
-			while ((errors = IsUnambiguousCall(expectedTargetDetails, method, targetResolveResult, typeArguments,
-				argumentList.GetArgumentResolveResults().ToArray(), argumentList.GetArgumentNames(), argumentList.FirstOptionalArgumentIndex, out foundMethod,
-				out var bestCandidateIsExpandedForm)) != OverloadResolutionErrors.None || bestCandidateIsExpandedForm != argumentList.IsExpandedForm)
-			{
-				switch (errors)
-				{
-					case OverloadResolutionErrors.OutVarTypeMismatch:
-						Debug.Assert(argumentList.UseImplicitlyTypedOut);
-						argumentList.UseImplicitlyTypedOut = false;
-						continue;
-					case OverloadResolutionErrors.TypeInferenceFailed:
-						if ((allowedTransforms & CallTransformation.RequireTypeArguments) != 0)
-						{
-							goto case OverloadResolutionErrors.WrongNumberOfTypeArguments;
-						}
-						goto default;
-					case OverloadResolutionErrors.WrongNumberOfTypeArguments:
-						Debug.Assert((allowedTransforms & CallTransformation.RequireTypeArguments) != 0);
-						if (requireTypeArguments)
-							goto default;
-						requireTypeArguments = true;
-						typeArguments = method.TypeArguments.ToArray();
-						continue;
-					case OverloadResolutionErrors.MissingArgumentForRequiredParameter:
-						if (argumentList.FirstOptionalArgumentIndex == -1)
-							goto default;
-						argumentList.FirstOptionalArgumentIndex = -1;
-						continue;
-					default:
-						// TODO : implement some more intelligent algorithm that decides which of these fixes (cast args, add target, cast target, add type args)
-						// is best in this case. Additionally we should not cast all arguments at once, but step-by-step try to add only a minimal number of casts.
-						if (argumentList.AddNamesToPrimitiveValues)
-						{
-							argumentList.AddNamesToPrimitiveValues = false;
-						}
-						else if (argumentList.FirstOptionalArgumentIndex >= 0)
-						{
-							argumentList.FirstOptionalArgumentIndex = -1;
-						}
-						else if (!argumentsCasted)
-						{
-							// If we added type arguments beforehand, but that didn't make the code any better,
-							// undo that decision and add casts first.
-							if (appliedRequireTypeArgumentsShortcut)
-							{
-								requireTypeArguments = false;
-								typeArguments = Empty<IType>.Array;
-								appliedRequireTypeArgumentsShortcut = false;
-							}
-							argumentsCasted = true;
-							argumentList.UseImplicitlyTypedOut = false;
-							CastArguments(argumentList.Arguments, argumentList.ExpectedParameters);
-						}
-						else if ((allowedTransforms & CallTransformation.RequireTarget) != 0 && !requireTarget)
-						{
-							requireTarget = true;
-							targetResolveResult = target.ResolveResult;
-						}
-						else if ((allowedTransforms & CallTransformation.RequireTarget) != 0 && !targetCasted)
-						{
-							if (skipTargetCast && requireTarget != originalRequireTarget)
-							{
-								requireTarget = originalRequireTarget;
-								if (!originalRequireTarget)
-									targetResolveResult = null;
-								allowedTransforms &= ~CallTransformation.RequireTarget;
-							}
-							else
-							{
-								targetCasted = true;
-								target = target.ConvertTo(method.DeclaringType, expressionBuilder);
-								targetResolveResult = target.ResolveResult;
-							}
-						}
-						else if ((allowedTransforms & CallTransformation.RequireTypeArguments) != 0 && !requireTypeArguments)
-						{
-							requireTypeArguments = true;
-							typeArguments = method.TypeArguments.ToArray();
-						}
-						else if ((allowedTransforms & CallTransformation.EnforceExplicitIn) != 0)
-						{
-							EnforceExplicitIn(argumentList.Arguments, argumentList.ExpectedParameters);
-							allowedTransforms &= ~CallTransformation.EnforceExplicitIn;
-						}
-						else
-						{
-							break;
-						}
-						continue;
-				}
-				// We've given up.
-				foundMethod = method;
-				break;
-			}
-			if ((allowedTransforms & CallTransformation.RequireTarget) != 0 && requireTarget)
-				transform |= CallTransformation.RequireTarget;
-			if ((allowedTransforms & CallTransformation.RequireTypeArguments) != 0 && requireTypeArguments)
-				transform |= CallTransformation.RequireTypeArguments;
+			if ((allowedTransforms & ReferenceTransformation.RequireTarget) != 0 && requireTarget)
+				transform |= ReferenceTransformation.RequireTarget;
+			if ((allowedTransforms & ReferenceTransformation.RequireTypeArguments) != 0 && requireTypeArguments)
+				transform |= ReferenceTransformation.RequireTypeArguments;
 			if (argumentList.FirstOptionalArgumentIndex < 0)
-				transform |= CallTransformation.NoOptionalArgumentAllowed;
+				transform |= ReferenceTransformation.NoOptionalArgumentAllowed;
 			if (!argumentList.AddNamesToPrimitiveValues)
-				transform |= CallTransformation.NoNamedArgsForPrettiness;
+				transform |= ReferenceTransformation.NoNamedArgsForPrettiness;
 			return transform;
-		}
-
-		private void EnforceExplicitIn(TranslatedExpression[] arguments, IParameter[] expectedParameters)
-		{
-			for (int i = 0; i < arguments.Length; i++)
-			{
-				if (expectedParameters[i].ReferenceKind != ReferenceKind.In)
-					continue;
-				if (arguments[i].Expression is DirectionExpression)
-					continue;
-
-				arguments[i] = WrapInAsRefReadOnly(arguments[i]);
-				expressionBuilder.statementBuilder.EmitAsRefReadOnly = true;
-			}
-		}
-
-		private TranslatedExpression WrapInAsRefReadOnly(TranslatedExpression arg)
-		{
-			return new DirectionExpression(
-				FieldDirection.In,
-				new InvocationExpression {
-					Target = new IdentifierExpression("ILSpyHelper_AsRefReadOnly"),
-					Arguments = { arg.Expression }
-				}
-			).WithRR(new ByReferenceResolveResult(arg.Type, ReferenceKind.In))
-			.WithoutILInstruction();
-		}
-
-		private bool IsPossibleExtensionMethodCallOnNull(IMethod method, IList<TranslatedExpression> arguments)
-		{
-			return method.IsExtensionMethod && arguments.Count > 0 && arguments[0].Expression is NullReferenceExpression;
-		}
-
-		static bool CanInferTypeArgumentsFromArguments(IMethod method, ArgumentList argumentList, TypeInference typeInference)
-		{
-			if (method.TypeParameters.Count == 0)
-				return true;
-			// always use unspecialized member, otherwise type inference fails
-			method = (IMethod)method.MemberDefinition;
-			IReadOnlyList<IType> paramTypesInArgumentOrder;
-			if (argumentList.ArgumentToParameterMap == null)
-				paramTypesInArgumentOrder = method.Parameters.SelectReadOnlyArray(p => p.Type);
-			else
-				paramTypesInArgumentOrder = argumentList.ArgumentToParameterMap
-					.SelectReadOnlyArray(
-						index => index >= 0 ? method.Parameters[index].Type : SpecialType.UnknownType
-					);
-			typeInference.InferTypeArguments(method.TypeParameters,
-				argumentList.Arguments.SelectReadOnlyArray(a => a.ResolveResult), paramTypesInArgumentOrder,
-				out bool success);
-			return success;
-		}
-
-		/// <summary>
-		/// C# has no syntax to spell out an anonymous type, so a null literal cannot be given such
-		/// a type with a cast. The minimal expression that produces a null value of an anonymous
-		/// type is a conditional expression whose never-taken branch creates an instance of the
-		/// type: <c>true ? null : new { A = default(int) }</c>.
-		/// Replaces null-literal arguments of an anonymous type with such an expression, so that
-		/// type arguments involving anonymous types (which cannot be written explicitly either)
-		/// become inferable from the arguments.
-		/// Returns true, if at least one argument was replaced.
-		/// </summary>
-		private bool PinTypesOfNullArguments(ArgumentList argumentList)
-		{
-			bool anyArgumentReplaced = false;
-			for (int i = 0; i < argumentList.Length; i++)
-			{
-				IType expectedType = argumentList.ExpectedParameters[i].Type;
-				if (argumentList.Arguments[i].Expression is not NullReferenceExpression)
-					continue;
-				if (!expectedType.IsAnonymousType() || NewAnonymousTypeInstance(expectedType) is not NewObj newObj)
-					continue;
-				var nullLiteral = argumentList.Arguments[i];
-				argumentList.Arguments[i] = new ConditionalExpression(new PrimitiveExpression(true),
-						nullLiteral.Expression.Detach(), expressionBuilder.Translate(newObj, expectedType))
-					.WithILInstruction(nullLiteral.ILInstructions)
-					.WithRR(new ResolveResult(expectedType));
-				anyArgumentReplaced = true;
-			}
-			return anyArgumentReplaced;
-		}
-
-		/// <summary>
-		/// Builds a 'newobj' instruction creating an instance of the anonymous type
-		/// <paramref name="type"/> with default property values; translating it yields
-		/// object-initializer syntax, the only way to name the type in source code. Returns null
-		/// if a property type involves an anonymous type other than by direct nesting (e.g. an
-		/// array of anonymous type), because its default value expression would have to name it.
-		/// </summary>
-		private NewObj? NewAnonymousTypeInstance(IType type)
-		{
-			var newObj = new NewObj(type.GetConstructors().Single());
-			foreach (var parameter in newObj.Method.Parameters)
-			{
-				ILInstruction? argument = parameter.Type.IsAnonymousType()
-					? NewAnonymousTypeInstance(parameter.Type)
-					: parameter.Type.ContainsAnonymousType() ? null : new DefaultValue(parameter.Type);
-				if (argument == null)
-					return null;
-				newObj.Arguments.Add(argument);
-			}
-			return newObj;
-		}
-
-		private void CastArguments(IList<TranslatedExpression> arguments, IList<IParameter> expectedParameters)
-		{
-			for (int i = 0; i < arguments.Count; i++)
-			{
-				if (settings.AnonymousTypes && expectedParameters[i].Type.ContainsAnonymousType())
-				{
-					if (arguments[i].Expression is LambdaExpression lambda)
-					{
-						ModifyReturnTypeOfLambda(lambda);
-					}
-				}
-				else
-				{
-					IParameter parameter = expectedParameters[i];
-					IType parameterType;
-					if (parameter.Type.Kind == TypeKind.Dynamic)
-					{
-						parameterType = expressionBuilder.compilation.FindType(KnownTypeCode.Object);
-					}
-					else
-					{
-						parameterType = parameter.Type;
-					}
-
-					if (parameter.ReferenceKind == ReferenceKind.In && parameterType is ByReferenceType brt && arguments[i].Type is not ByReferenceType)
-					{
-						parameterType = brt.ElementType;
-					}
-
-					arguments[i] = arguments[i].ConvertTo(parameterType, expressionBuilder, allowImplicitConversion: false);
-				}
-			}
 		}
 
 		static bool IsNullConditional(Expression expr)
 		{
 			return expr is UnaryOperatorExpression uoe && uoe.Operator == UnaryOperatorType.NullConditional;
-		}
-
-		private void ModifyReturnTypeOfLambda(LambdaExpression lambda)
-		{
-			var resolveResult = (DecompiledLambdaResolveResult)lambda.GetResolveResult();
-			if (lambda.Body is Expression exprBody)
-				lambda.Body = new TranslatedExpression(exprBody.Detach()).ConvertTo(resolveResult.ReturnType, expressionBuilder);
-			else
-				ModifyReturnStatementInsideLambda(resolveResult.ReturnType, lambda);
-			resolveResult.InferredReturnType = resolveResult.ReturnType;
-		}
-
-		private void ModifyReturnStatementInsideLambda(IType returnType, AstNode parent)
-		{
-			foreach (var child in parent.Children)
-			{
-				if (child is LambdaExpression || child is AnonymousMethodExpression)
-					continue;
-				if (child is ReturnStatement ret)
-				{
-					if (ret.Expression is not null)
-						ret.Expression = new TranslatedExpression(ret.Expression.Detach()).ConvertTo(returnType, expressionBuilder);
-					continue;
-				}
-				ModifyReturnStatementInsideLambda(returnType, child);
-			}
 		}
 
 		private bool IsDelegateEqualityComparison(IMethod method, IList<TranslatedExpression> arguments)
@@ -1535,7 +1470,15 @@ namespace ICSharpCode.Decompiler.CSharp
 			var conversions = CSharpConversions.Get(expressionBuilder.compilation);
 			IType targetType = method.ReturnType;
 			var conv = conversions.ImplicitConversion(argument.Type, targetType);
-			if (!(conv.IsUserDefined && conv.IsValid && conv.Method.Equals(method, NormalizeTypeVisitor.TypeErasure)))
+			// The compiler emits an implicit span conversion as a call to one of the span types'
+			// own members, so such a call is the conversion and folding it back is exact. Any
+			// other method reaching this point is a user-defined conversion operator, which only
+			// the user-defined conversion resolving to that very operator may be folded into.
+			bool directlyConvertible = conv.IsValid
+				&& (conv.IsUserDefined
+					? conv.Method.Equals(method, NormalizeTypeVisitor.TypeErasure)
+					: conv.IsImplicitSpanConversion && IsEquivalentToSpanConversion(method));
+			if (!directlyConvertible)
 			{
 				// implicit conversion to targetType isn't directly possible, so first insert a cast to the argument type
 				argument = argument.ConvertTo(method.Parameters[0].Type, expressionBuilder);
@@ -1551,221 +1494,86 @@ namespace ICSharpCode.Decompiler.CSharp
 				.WithRR(new ConversionResolveResult(targetType, argument.ResolveResult, conv));
 		}
 
-		OverloadResolutionErrors IsUnambiguousCall(ExpectedTargetDetails expectedTargetDetails, IMethod method,
-			ResolveResult? target, IType[] typeArguments, ResolveResult[] arguments,
-			string[]? argumentNames, int firstOptionalArgumentIndex,
-			out IParameterizedMember? foundMember, out bool bestCandidateIsExpandedForm)
+		/// <summary>The parameters a call takes its argument names from: for an indexer access the
+		/// indexer's, which the type system reads off the getter, not the accessor's. C# cannot
+		/// declare accessors that name them differently, but other languages can.</summary>
+		internal static IReadOnlyList<IParameter> GetNamedParameters(IMethod method)
 		{
-			foundMember = null;
-			bestCandidateIsExpandedForm = false;
-			var currentTypeDefinition = resolver.CurrentTypeDefinition;
-			var lookup = new MemberLookup(currentTypeDefinition, currentTypeDefinition.ParentModule);
-
-			Log.WriteLine("IsUnambiguousCall: Performing overload resolution for " + method);
-			Log.WriteCollection("  Arguments: ", arguments);
-
-			argumentNames = firstOptionalArgumentIndex < 0 || argumentNames == null
-				? argumentNames
-				: argumentNames.Take(firstOptionalArgumentIndex).ToArray();
-
-			var or = new OverloadResolution(resolver.Compilation,
-				arguments, argumentNames, typeArguments,
-				conversions: expressionBuilder.resolver.conversions);
-			if (expectedTargetDetails.CallOpCode == OpCode.NewObj)
-			{
-				foreach (IMethod ctor in method.DeclaringType.GetConstructors())
-				{
-					bool allowProtectedAccess =
-						resolver.CurrentTypeDefinition == method.DeclaringTypeDefinition;
-					if (lookup.IsAccessible(ctor, allowProtectedAccess))
-					{
-						Log.Indent();
-						OverloadResolutionErrors errors = or.AddCandidate(ctor);
-						Log.Unindent();
-						or.LogCandidateAddingResult("  Candidate", ctor, errors);
-					}
-				}
-			}
-			else if (method.IsOperator)
-			{
-				IEnumerable<IParameterizedMember> operatorCandidates;
-				if (arguments.Length == 1)
-				{
-					IType argType = NullableType.GetUnderlyingType(arguments[0].Type);
-					operatorCandidates = resolver.GetUserDefinedOperatorCandidates(argType, method.Name);
-					if (method.Name == "op_Explicit")
-					{
-						// For casts, also consider candidates from the target type we are casting to.
-						var hashSet = new HashSet<IParameterizedMember>(operatorCandidates);
-						IType targetType = NullableType.GetUnderlyingType(method.ReturnType);
-						hashSet.UnionWith(
-							resolver.GetUserDefinedOperatorCandidates(targetType, method.Name)
-						);
-						operatorCandidates = hashSet;
-					}
-				}
-				else if (arguments.Length == 2)
-				{
-					IType lhsType = NullableType.GetUnderlyingType(arguments[0].Type);
-					IType rhsType = NullableType.GetUnderlyingType(arguments[1].Type);
-					var hashSet = new HashSet<IParameterizedMember>();
-					hashSet.UnionWith(resolver.GetUserDefinedOperatorCandidates(lhsType, method.Name));
-					hashSet.UnionWith(resolver.GetUserDefinedOperatorCandidates(rhsType, method.Name));
-					operatorCandidates = hashSet;
-				}
-				else
-				{
-					operatorCandidates = EmptyList<IParameterizedMember>.Instance;
-				}
-				foreach (var m in operatorCandidates)
-				{
-					or.AddCandidate(m);
-				}
-			}
-			else if (target == null)
-			{
-				var result = resolver.ResolveSimpleName(method.Name, typeArguments, isInvocationTarget: true)
-					as MethodGroupResolveResult;
-				if (result == null)
-					return OverloadResolutionErrors.AmbiguousMatch;
-				or.AddMethodLists(result.MethodsGroupedByDeclaringType.ToArray());
-			}
-			else
-			{
-				var result = lookup.Lookup(target, method.Name, typeArguments, isInvocation: true) as MethodGroupResolveResult;
-				if (result == null)
-					return OverloadResolutionErrors.AmbiguousMatch;
-				or.AddMethodLists(result.MethodsGroupedByDeclaringType.ToArray());
-			}
-			bestCandidateIsExpandedForm = or.BestCandidateIsExpandedForm;
-			if (or.BestCandidateErrors != OverloadResolutionErrors.None)
-				return or.BestCandidateErrors;
-			if (or.IsAmbiguous)
-				return OverloadResolutionErrors.AmbiguousMatch;
-			foundMember = or.GetBestCandidateWithSubstitutedTypeArguments();
-			if (!IsAppropriateCallTarget(expectedTargetDetails, method, foundMember))
-				return OverloadResolutionErrors.AmbiguousMatch;
-			var map = or.GetArgumentToParameterMap();
-			for (int i = 0; i < arguments.Length; i++)
-			{
-				ResolveResult arg = arguments[i];
-				int parameterIndex = map[i];
-				if (arg is OutVarResolveResult rr && parameterIndex >= 0)
-				{
-					var param = foundMember.Parameters[parameterIndex];
-					var paramType = param.Type.UnwrapByRef();
-					if (!paramType.Equals(rr.OriginalVariableType))
-						return OverloadResolutionErrors.OutVarTypeMismatch;
-				}
-			}
-
-			return OverloadResolutionErrors.None;
+			return method.AccessorOwner is IProperty { IsIndexer: true } indexer
+				? indexer.Parameters
+				: method.Parameters;
 		}
 
-		bool IsUnambiguousAccess(ExpectedTargetDetails expectedTargetDetails, ResolveResult? target, IMethod method,
-			IList<TranslatedExpression> arguments, string[]? argumentNames, [NotNullWhen(true)] out IMember? foundMember)
+		/// <summary>Whether the accessor is written as a property or indexer access. An accessor
+		/// with more parameters than that syntax takes is written as a call, including the
+		/// assigned value.</summary>
+		static bool IsWrittenAsMemberAccess(IMethod method)
 		{
-			Log.WriteLine("IsUnambiguousAccess: Performing overload resolution for " + method);
-			Log.WriteCollection("  Arguments: ", arguments.Select(a => a.ResolveResult));
-
-			foundMember = null;
-			if (target == null)
-			{
-				var result = resolver.ResolveSimpleName(method.AccessorOwner!.Name,
-					EmptyList<IType>.Instance,
-					isInvocationTarget: false) as MemberResolveResult;
-				if (result == null || result.IsError)
-					return false;
-				foundMember = result.Member;
-			}
-			else
-			{
-				var lookup = new MemberLookup(resolver.CurrentTypeDefinition, resolver.CurrentTypeDefinition.ParentModule);
-				if (method.AccessorOwner!.SymbolKind == SymbolKind.Indexer)
-				{
-					var or = new OverloadResolution(resolver.Compilation,
-						arguments.SelectArray(a => a.ResolveResult),
-						argumentNames: argumentNames,
-						typeArguments: Empty<IType>.Array,
-						conversions: expressionBuilder.resolver.conversions);
-					or.AddMethodLists(lookup.LookupIndexers(target));
-					if (or.BestCandidateErrors != OverloadResolutionErrors.None)
-						return false;
-					if (or.IsAmbiguous)
-						return false;
-					foundMember = or.GetBestCandidateWithSubstitutedTypeArguments();
-				}
-				else
-				{
-					var result = lookup.Lookup(target,
-						method.AccessorOwner!.Name,
-						EmptyList<IType>.Instance,
-						isInvocation: false) as MemberResolveResult;
-					if (result == null || result.IsError)
-						return false;
-					foundMember = result.Member;
-				}
-			}
-			return foundMember != null && IsAppropriateCallTarget(expectedTargetDetails, method.AccessorOwner, foundMember);
+			if (!method.IsAccessor)
+				return false;
+			if (method.AccessorOwner!.SymbolKind == SymbolKind.Indexer)
+				return true;
+			return method.Parameters.Count == (method.ReturnType.IsKnownType(KnownTypeCode.Void) ? 1 : 0);
 		}
 
 		ExpressionWithResolveResult HandleAccessorCall(ExpectedTargetDetails expectedTargetDetails, IMethod method,
-			TranslatedExpression target, List<TranslatedExpression> arguments, string[]? argumentNames)
+			TranslatedExpression target, ArgumentList argumentList)
 		{
-			bool requireTarget;
-			if (settings.AlwaysQualifyMemberReferences || method.AccessorOwner!.SymbolKind == SymbolKind.Indexer || expressionBuilder.HidesVariableWithName(method.AccessorOwner.Name))
-				requireTarget = true;
-			else if (method.IsStatic)
-				requireTarget = !expressionBuilder.IsCurrentOrContainingType(method.DeclaringTypeDefinition);
-			else
-				requireTarget = !(target.Expression is ThisReferenceExpression);
-			bool targetCasted = false;
+			// An indexer has no name of its own to write, so it can never drop its target.
+			bool requireTarget = method.AccessorOwner!.SymbolKind == SymbolKind.Indexer
+				|| expressionBuilder.RequiresQualifier(method.AccessorOwner, target,
+					nonVirtualDispatch: expectedTargetDetails.CallOpCode != OpCode.CallVirt);
 			bool isSetter = method.ReturnType.IsKnownType(KnownTypeCode.Void);
-			bool argumentsCasted = (isSetter && method.Parameters.Count == 1) || (!isSetter && method.Parameters.Count == 0);
-			var targetResolveResult = requireTarget ? target.ResolveResult : null;
+			// Readability names are for arguments a call would otherwise leave unexplained; an
+			// access writes its index out regardless. Ambiguity is resolved by casting the target.
+			argumentList.AddNamesToPrimitiveValues = false;
+			// The accessor is probed with GetArgumentResolveResultsDirect(), which does not
+			// substitute OutVarResolveResult, so an implicitly typed out variable would be emitted
+			// against an argument list the disambiguator never validated.
+			argumentList.UseImplicitlyTypedOut = false;
 
 			TranslatedExpression value = default(TranslatedExpression);
 			if (isSetter)
 			{
-				value = arguments.Last();
-				arguments.Remove(value);
+				// The assigned value is not part of the member reference, so it is removed before
+				// the arguments are counted, named or cast.
+				value = argumentList.Arguments[argumentList.Length - 1];
+				argumentList.Arguments = argumentList.Arguments.Take(argumentList.Length - 1).ToArray();
+				argumentList.ArgumentToParameterMap = argumentList.ArgumentToParameterMap
+					?.Take(argumentList.ArgumentToParameterMap.Count - 1).ToArray();
 			}
 
-			IMember? foundMember;
-			while (!IsUnambiguousAccess(expectedTargetDetails, targetResolveResult, method, arguments, argumentNames, out foundMember))
+			// An indexer access and an index initializer element both spell out at least one index,
+			// so the first one is kept whatever its default is: dropping every argument would turn
+			// the one into a property access and leave the other with no element to assign to.
+			// An index initializer is written as an element access even for a parameterized
+			// property, which is why the symbol kind alone does not decide this.
+			if (argumentList.FirstOptionalArgumentIndex == 0 && argumentList.Length > 0
+				&& (method.AccessorOwner.SymbolKind == SymbolKind.Indexer
+					|| target.ResolveResult is InitializedObjectResolveResult))
 			{
-				if (!argumentsCasted)
-				{
-					argumentsCasted = true;
-					CastArguments(arguments, method.Parameters.ToList());
-				}
-				else if (!requireTarget)
-				{
-					requireTarget = true;
-					targetResolveResult = target.ResolveResult;
-				}
-				else if (!targetCasted)
-				{
-					targetCasted = true;
-					target = target.ConvertTo(method.AccessorOwner!.DeclaringType, expressionBuilder);
-					targetResolveResult = target.ResolveResult;
-				}
-				else
-				{
-					foundMember = method.AccessorOwner!;
-					break;
-				}
+				argumentList.FirstOptionalArgumentIndex = 1;
 			}
+			var disambiguator = Disambiguator.ForAccessor(expressionBuilder, method, argumentList, target,
+				requireTarget, expectedTargetDetails);
+			IMember? foundMember = disambiguator.Resolved ? disambiguator.FoundMember : method.AccessorOwner!;
+			requireTarget = disambiguator.RequireTarget;
+			target = disambiguator.Target;
+			argumentList = disambiguator.Arguments;
 
 			var rr = new MemberResolveResult(target.ResolveResult, foundMember);
+			// Only an indexer access writes an argument list; a property access has none, so the
+			// expressions are built solely on the branches that put them in the output.
+			bool hasArguments = argumentList.GetActualArgumentCount() != 0;
 
 			if (isSetter)
 			{
 				TranslatedExpression expr;
 
-				if (arguments.Count != 0)
+				if (hasArguments)
 				{
-					expr = new IndexerExpression(target.ResolveResult is InitializedObjectResolveResult ? null : target.Expression, arguments.Select(a => a.Expression))
+					expr = new IndexerExpression(target.ResolveResult is InitializedObjectResolveResult ? null : target.Expression,
+						argumentList.GetArgumentExpressions())
 						.WithoutILInstruction().WithRR(rr);
 				}
 				else if (requireTarget)
@@ -1795,9 +1603,9 @@ namespace ICSharpCode.Decompiler.CSharp
 			}
 			else
 			{
-				if (arguments.Count != 0)
+				if (hasArguments)
 				{
-					return new IndexerExpression(target.Expression, arguments.Select(a => a.Expression))
+					return new IndexerExpression(target.Expression, argumentList.GetArgumentExpressions())
 						.WithoutILInstruction().WithRR(rr);
 				}
 				else if (requireTarget)
@@ -1811,26 +1619,6 @@ namespace ICSharpCode.Decompiler.CSharp
 						.WithoutILInstruction().WithRR(rr);
 				}
 			}
-		}
-
-		bool IsAppropriateCallTarget(ExpectedTargetDetails expectedTargetDetails, IMember expectedTarget, IMember actualTarget)
-		{
-			if (expectedTarget.Equals(actualTarget, NormalizeTypeVisitor.TypeErasure))
-				return true;
-
-			if (expectedTargetDetails.CallOpCode == OpCode.CallVirt && actualTarget.IsOverride)
-			{
-				if (expectedTargetDetails.NeedsBoxingConversion && actualTarget.DeclaringType.IsReferenceType != true)
-					return false;
-				foreach (var possibleTarget in InheritanceHelper.GetBaseMembers(actualTarget, false))
-				{
-					if (expectedTarget.Equals(possibleTarget, NormalizeTypeVisitor.TypeErasure))
-						return true;
-					if (!possibleTarget.IsOverride)
-						break;
-				}
-			}
-			return false;
 		}
 
 		ExpressionWithResolveResult HandleConstructorCall(ExpectedTargetDetails expectedTargetDetails, ResolveResult? target, IMethod method, ArgumentList argumentList)
@@ -1861,24 +1649,9 @@ namespace ICSharpCode.Decompiler.CSharp
 			}
 			else
 			{
-				while (IsUnambiguousCall(expectedTargetDetails, method, null, Empty<IType>.Array,
-					argumentList.GetArgumentResolveResults().ToArray(),
-					argumentList.GetArgumentNames(), argumentList.FirstOptionalArgumentIndex, out _,
-					out var bestCandidateIsExpandedForm) != OverloadResolutionErrors.None || bestCandidateIsExpandedForm != argumentList.IsExpandedForm)
-				{
-					if (argumentList.AddNamesToPrimitiveValues)
-					{
-						argumentList.AddNamesToPrimitiveValues = false;
-						continue;
-					}
-					if (argumentList.FirstOptionalArgumentIndex >= 0)
-					{
-						argumentList.FirstOptionalArgumentIndex = -1;
-						continue;
-					}
-					CastArguments(argumentList.Arguments, argumentList.ExpectedParameters);
-					break; // make sure that we don't not end up in an infinite loop
-				}
+				var disambiguator = Disambiguator.ForConstructorCall(expressionBuilder, method, argumentList,
+					expectedTargetDetails);
+				argumentList = disambiguator.Arguments;
 				IType? returnTypeOverride = null;
 				if (typeSystem.MainModule.TypeSystemOptions.HasFlag(TypeSystemOptions.NativeIntegersWithoutAttribute))
 				{
@@ -2029,40 +1802,11 @@ namespace ICSharpCode.Decompiler.CSharp
 					thisArg = thisArgBox.Argument;
 				}
 				TranslatedExpression target = expressionBuilder.Translate(thisArg!, targetType);
-				var currentTarget = target;
-				bool targetCasted = false;
-				bool addTypeArguments = false;
-				// Initial inputs for IsUnambiguousMethodReference:
-				ResolveResult targetResolveResult = target.ResolveResult;
-				IReadOnlyList<IType> typeArguments = EmptyList<IType>.Instance;
-				if (thisArg!.MatchLdNull())
-				{
-					targetCasted = true;
-					currentTarget = currentTarget.ConvertTo(targetType, expressionBuilder);
-					targetResolveResult = currentTarget.ResolveResult;
-				}
-				// Find somewhat minimal solution:
-				ResolveResult? result;
-				while (!IsUnambiguousMethodReference(expectedTargetDetails, method, targetResolveResult, typeArguments, true, out result))
-				{
-					if (!targetCasted)
-					{
-						// try casting target
-						targetCasted = true;
-						currentTarget = currentTarget.ConvertTo(targetType, expressionBuilder);
-						targetResolveResult = currentTarget.ResolveResult;
-						continue;
-					}
-					if (!addTypeArguments)
-					{
-						// try adding type arguments
-						addTypeArguments = true;
-						typeArguments = method.TypeArguments;
-						continue;
-					}
-					break;
-				}
-				return (currentTarget, addTypeArguments, method.Name, result!);
+				// A null literal carries no type at all, so its cast cannot wait its turn.
+				var disambiguator = Disambiguator.ForMethodReference(expressionBuilder, method, targetType,
+					target, requireTarget: true, expectedTargetDetails, isExtensionMethodReference: true,
+					castTargetUpFront: thisArg!.MatchLdNull());
+				return (disambiguator.Target, disambiguator.RequireTypeArguments, method.Name, disambiguator.Result!);
 			}
 			else
 			{
@@ -2086,52 +1830,19 @@ namespace ICSharpCode.Decompiler.CSharp
 					memberStatic: method.IsStatic,
 					memberDeclaringType: method.DeclaringType);
 				// check if target is required
-				bool requireTarget = expressionBuilder.HidesVariableWithName(method.Name)
-					|| (method.IsStatic ? !expressionBuilder.IsCurrentOrContainingType(method.DeclaringTypeDefinition) : !(target.Expression is ThisReferenceExpression));
-				// Try to find minimal expression
-				// If target is required, include it from the start
-				bool targetAdded = requireTarget;
-				TranslatedExpression currentTarget = targetAdded ? target : default;
-				// Remember other decisions:
-				bool targetCasted = false;
-				bool addTypeArguments = false;
-				// Initial inputs for IsUnambiguousMethodReference:
-				ResolveResult? targetResolveResult = targetAdded ? target.ResolveResult : null;
-				IReadOnlyList<IType> typeArguments = EmptyList<IType>.Instance;
-				// Find somewhat minimal solution:
-				ResolveResult? result;
-				while (!IsUnambiguousMethodReference(expectedTargetDetails, method, targetResolveResult, typeArguments, false, out result))
-				{
-					if (!addTypeArguments)
-					{
-						// try adding type arguments
-						addTypeArguments = true;
-						typeArguments = method.TypeArguments;
-						continue;
-					}
-					if (!targetAdded)
-					{
-						// try adding target
-						targetAdded = true;
-						currentTarget = target;
-						targetResolveResult = target.ResolveResult;
-						continue;
-					}
-					if (!targetCasted)
-					{
-						// try casting target
-						targetCasted = true;
-						currentTarget = currentTarget.ConvertTo(targetType, expressionBuilder);
-						targetResolveResult = currentTarget.ResolveResult;
-						continue;
-					}
-					break;
-				}
+				bool requireTarget = expressionBuilder.RequiresQualifier(method, target,
+					nonVirtualDispatch: expectedTargetDetails.CallOpCode != OpCode.CallVirt);
+				var disambiguator = Disambiguator.ForMethodReference(expressionBuilder, method, targetType,
+					target, requireTarget, expectedTargetDetails, isExtensionMethodReference: false);
+				ResolveResult? result = disambiguator.Result;
 				if (result is MethodGroupResolveResult mgrr)
 				{
 					result = mgrr.WithChosenMethod(method);
 				}
-				return (currentTarget, addTypeArguments, method.Name, result!);
+				// BuildDelegateReference tells a qualified reference from an unqualified one by
+				// whether it got a target expression at all.
+				return (disambiguator.RequireTarget ? disambiguator.Target : default,
+					disambiguator.RequireTypeArguments, method.Name, result!);
 			}
 		}
 
@@ -2146,54 +1857,6 @@ namespace ICSharpCode.Decompiler.CSharp
 					targetExpression.ResolveResult,
 					Conversion.MethodGroupConversion(method, expectedTargetDetails.CallOpCode == OpCode.CallVirt, false)));
 			return oce;
-		}
-
-		bool IsUnambiguousMethodReference(ExpectedTargetDetails expectedTargetDetails, IMethod method, ResolveResult? target, IReadOnlyList<IType> typeArguments, bool isExtensionMethodReference, [NotNullWhen(true)] out ResolveResult? result)
-		{
-			Log.WriteLine("IsUnambiguousMethodReference: Performing overload resolution for " + method);
-
-			var lookup = new MemberLookup(resolver.CurrentTypeDefinition, resolver.CurrentTypeDefinition.ParentModule);
-			OverloadResolution or;
-
-			if (isExtensionMethodReference)
-			{
-				result = resolver.ResolveMemberAccess(target, method.Name, typeArguments, NameLookupMode.InvocationTarget) as MethodGroupResolveResult;
-				if (result == null)
-					return false;
-				or = ((MethodGroupResolveResult)result).PerformOverloadResolution(resolver.CurrentTypeResolveContext.Compilation,
-					method.Parameters.SelectReadOnlyArray(p => new TypeResolveResult(p.Type)),
-					argumentNames: null, allowExtensionMethods: true);
-				if (or == null || or.IsAmbiguous)
-					return false;
-			}
-			else
-			{
-				or = new OverloadResolution(resolver.Compilation,
-					arguments: method.Parameters.SelectReadOnlyArray(p => new TypeResolveResult(p.Type)), // there are no arguments, use parameter types
-					argumentNames: null, // argument names are not possible
-					typeArguments.ToArray(),
-					conversions: expressionBuilder.resolver.conversions
-				);
-				if (target == null)
-				{
-					result = resolver.ResolveSimpleName(method.Name, typeArguments, isInvocationTarget: false);
-					if (!(result is MethodGroupResolveResult mgrr))
-						return false;
-					or.AddMethodLists(mgrr.MethodsGroupedByDeclaringType.ToArray());
-				}
-				else
-				{
-					result = lookup.Lookup(target, method.Name, typeArguments, isInvocation: false);
-					if (!(result is MethodGroupResolveResult mgrr))
-						return false;
-					or.AddMethodLists(mgrr.MethodsGroupedByDeclaringType.ToArray());
-				}
-			}
-
-			var foundMethod = or.GetBestCandidateWithSubstitutedTypeArguments();
-			if (!IsAppropriateCallTarget(expectedTargetDetails, method, foundMethod))
-				return false;
-			return result is MethodGroupResolveResult;
 		}
 
 		static MethodGroupResolveResult ToMethodGroup(IMethod method, ILFunction localFunction)

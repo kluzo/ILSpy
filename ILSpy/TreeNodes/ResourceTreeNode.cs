@@ -21,6 +21,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 
+using ICSharpCode.Decompiler.Util;
 using ICSharpCode.Decompiler;
 using ICSharpCode.Decompiler.CSharp.ProjectDecompiler;
 using ICSharpCode.Decompiler.IL;
@@ -33,9 +34,8 @@ using ICSharpCode.ILSpy.TextView;
 namespace ICSharpCode.ILSpy.TreeNodes
 {
 	/// <summary>
-	/// Default resource entry node — used when no specialised handler (image, XAML, .resources
-	/// file, …) is registered for a given resource. The Avalonia port currently always falls
-	/// back to this plain node since the typed handlers are not yet ported.
+	/// Default resource entry node used when no specialized factory claims a resource, such as
+	/// an image, XAML file, or .resources file.
 	/// </summary>
 	public class ResourceTreeNode : ILSpyTreeNode
 	{
@@ -92,7 +92,7 @@ namespace ICSharpCode.ILSpy.TreeNodes
 
 		async Task SaveAsync()
 		{
-			var defaultName = Path.GetFileName(WholeProjectDecompiler.SanitizeFileName(Resource.Name));
+			var defaultName = Path.GetFileName(PathUtilities.SanitizeRelativePath(Resource.Name));
 			var path = await FilePickers.SaveAsync("All files|*.*", defaultName).ConfigureAwait(false);
 			if (path == null)
 				return;

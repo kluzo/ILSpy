@@ -40,6 +40,29 @@ namespace ICSharpCode.BamlDecompiler
 				"System.Xml, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089"
 			};
 
+		// A type each of these assemblies must define for the module resolved under its name to be
+		// the assembly BAML means by it. .NET ships a WindowsBase facade on every platform - it
+		// resolves everywhere and carries none of the WPF types, because those live in the
+		// WindowsDesktop runtime pack - and a module like that has to give way to the synthetic
+		// stand-in the way an assembly that does not resolve at all does. Without this, a document
+		// using System.Windows.Point or Size is lost outright on a machine without WPF.
+		static readonly Dictionary<string, TopLevelTypeName> wellKnownProbeTypes = new(StringComparer.OrdinalIgnoreCase) {
+			["WindowsBase"] = new TopLevelTypeName("System.Windows", "Point"),
+			["PresentationCore"] = new TopLevelTypeName("System.Windows.Media", "Brush"),
+			["PresentationFramework"] = new TopLevelTypeName("System.Windows.Controls", "Button")
+		};
+
+		/// <summary>
+		/// Whether <paramref name="file"/> is the assembly its name claims, rather than a facade
+		/// standing where it should be.
+		/// </summary>
+		static bool IsTheAssemblyItIsNamedAfter(MetadataFile file)
+		{
+			if (!wellKnownProbeTypes.TryGetValue(file.Name, out var probeType))
+				return true;
+			return !file.GetTypeDefinition(probeType).IsNil;
+		}
+
 		// The WPF assemblies whose types serialize under the presentation XML namespace. When one of
 		// these has to be synthesized (e.g. inspecting a WPF binary on a non-Windows machine), the
 		// synthetic module reproduces its XmlnsDefinitionAttribute mapping so known types still emit
@@ -86,6 +109,8 @@ namespace ICSharpCode.BamlDecompiler
 				reference.IsAssembly ? "A:" + ((IAssemblyReference)reference.Reference).FullName :
 									   "M:" + reference.Reference);
 			var processedAssemblyReferences = new HashSet<(bool IsAssembly, MetadataFile Parent, object Reference)>(comparer);
+			var referencedAssemblySet = new HashSet<MetadataFile>();
+			using var snapshot = assemblyResolver.BeginSnapshot();
 			while (assemblyReferenceQueue.Count > 0)
 			{
 				var asmRef = assemblyReferenceQueue.Dequeue();
@@ -100,9 +125,19 @@ namespace ICSharpCode.BamlDecompiler
 				{
 					asm = assemblyResolver.ResolveModule(asmRef.MainModule, (string)asmRef.Reference);
 				}
-				if (asm != null)
+				// Multiple reference versions may resolve to the same file; walk its references once.
+				if (asm != null && referencedAssemblySet.Add(asm))
 				{
 					referencedAssemblies.Add(asm);
+					// Whether an element is a markup extension is decided by walking its base types,
+					// and a base type can sit in an assembly the document's own assembly never names.
+					// Stopping at the assemblies it does name leaves such a type unresolved, the
+					// extension unrecognised, and the decompiler's placeholder namespace in the XAML
+					// (issue #2930).
+					foreach (var indirectReference in asm.AssemblyReferences)
+					{
+						assemblyReferenceQueue.Enqueue((true, asm, indirectReference));
+					}
 					var metadata = asm.Metadata;
 					foreach (var h in metadata.ExportedTypes)
 					{
@@ -120,6 +155,11 @@ namespace ICSharpCode.BamlDecompiler
 					}
 				}
 			}
+			// A facade standing in for a well-known assembly is worse than nothing: it satisfies the
+			// name, so no stand-in is synthesized, and then every type BAML expects from it is
+			// missing. Drop it and let the stand-in below take its place.
+			referencedAssemblies.RemoveAll(file => !IsTheAssemblyItIsNamedAfter(file));
+			ReferenceClosure = referencedAssemblies;
 			var mainModuleWithOptions = mainModule.WithOptions(TypeSystemOptions.Default);
 			var referencedAssembliesWithOptions = referencedAssemblies.Select(file => file.WithOptions(TypeSystemOptions.Default));
 			// Substitute a synthetic stand-in for every well-known BAML assembly that could not be
@@ -167,5 +207,7 @@ namespace ICSharpCode.BamlDecompiler
 		}
 
 		public new MetadataModule MainModule { get; }
+
+		public IReadOnlyList<MetadataFile> ReferenceClosure { get; }
 	}
 }

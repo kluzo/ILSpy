@@ -23,10 +23,19 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 
+using ICSharpCode.Decompiler.CSharp.Syntax;
+using ICSharpCode.Decompiler.IL;
 using ICSharpCode.Decompiler.Util;
 
 namespace ICSharpCode.Decompiler.DebugSteps
 {
+	public enum StepPhase
+	{
+		None,
+		ILAst,
+		CSharp
+	}
+
 	/// <summary>
 	/// Exception thrown when a debug-step-enabled transform pipeline runs into the <see cref="Stepper.StepLimit"/>.
 	/// </summary>
@@ -89,6 +98,7 @@ namespace ICSharpCode.Decompiler.DebugSteps
 		public class Node
 		{
 			public string Description { get; }
+			public StepPhase Phase => GetPhase(this);
 			public object? Position { get; set; }
 			public object? ModifiedNode { get; set; }
 			/// <summary>
@@ -117,6 +127,24 @@ namespace ICSharpCode.Decompiler.DebugSteps
 			public int EndStep { get; set; }
 
 			public IList<Node> Children { get; } = new List<Node>();
+
+			static StepPhase GetPhase(Node node)
+			{
+				switch (node.Position)
+				{
+					case ILInstruction:
+						return StepPhase.ILAst;
+					case AstNode:
+						return StepPhase.CSharp;
+				}
+				foreach (var child in node.Children)
+				{
+					StepPhase phase = GetPhase(child);
+					if (phase != StepPhase.None)
+						return phase;
+				}
+				return StepPhase.None;
+			}
 
 			public Node(string description)
 			{
@@ -182,6 +210,13 @@ namespace ICSharpCode.Decompiler.DebugSteps
 		readonly Stack<Node> groups;
 		readonly IList<Node> steps;
 		int step = 0;
+
+		/// <summary>
+		/// Index the next recorded step will be given. It equals <see cref="StepLimit"/> exactly at the
+		/// point the limit is about to halt the pipeline, so a caller unwinding for a different reason
+		/// can tell whether it is standing on the step a replay was aiming for.
+		/// </summary>
+		public int CurrentStep => step;
 
 		public Stepper()
 		{
@@ -255,6 +290,30 @@ namespace ICSharpCode.Decompiler.DebugSteps
 				return null;
 			}
 		}
+
+		/// <summary>
+		/// Closes every group that is still open, e.g. after an exception unwound out of the transform
+		/// that started them. Without this, everything recorded afterwards is filed as a child of the
+		/// group that failed, and that group's <see cref="Node.EndStep"/> still points at its own start,
+		/// so replaying "the state after this step" lands on the wrong step.
+		/// The groups are kept even when empty: a group that recorded nothing before it was abandoned is
+		/// precisely the one worth seeing, and <see cref="EndGroup"/>'s removal path expects the group to
+		/// still be the last entry of its parent, which an unwind cannot guarantee.
+		/// Closing stops at <paramref name="targetDepth"/>, which every caller must state: a group that
+		/// was already open before the
+		/// unwinding code ran belongs to whoever opened it, not to the unwind.
+		/// </summary>
+		public void EndOpenGroups(int targetDepth)
+		{
+			while (groups.Count > targetDepth)
+				EndGroup(keepIfEmpty: true);
+		}
+
+		/// <summary>
+		/// How many groups are currently open. Take it before entering code that may unwind, and hand
+		/// it back to <see cref="EndOpenGroups"/> so only the groups that code opened are closed.
+		/// </summary>
+		public int GroupDepth => groups.Count;
 
 		public void EndGroup(bool keepIfEmpty = false)
 		{
